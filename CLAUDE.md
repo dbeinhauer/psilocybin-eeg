@@ -20,7 +20,11 @@ Analysis stages 00-07 are complete. Stage 06b (`06b-corrca-condition-comparison`
 the CorrCA counterpart of stage 06, on the same joins and figures. Stage 08 (`src/models/`, a contrastive synchrony
 model trained on the music wavelet power) opens the ML phase; it is a baseline meant to
 be iterated through its config, `config/models/contrastive_synchrony.yaml`. ASSR is its
-held-out validation set and is never trained on.
+held-out validation set and is never trained on. Stage 09
+(`09-component-combination`, `scripts/run_component_combination.py`) runs after a
+decomposition: it averages every signed subset of the max-abs-normalised CorrCA filters
+and keeps the mix that best separates Placebo from Psilocybin at 40 Hz (optionally plus
+the Placebo response), with a selection-aware swap null and leave-one-out.
 
 ## Environment
 
@@ -190,7 +194,7 @@ but the order never changes. Band files are prefixed with the band name.
 
 ## HPC
 
-PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (66 of them), which is
+PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (67 of them), which is
 the only cluster target. Each template runs its script inside a container via a heredoc'd
 inner script. When adding one, copy an existing template's resource shape rather than inventing
 a new one, and keep the job in the stage directory matching its script.

@@ -62,6 +62,8 @@ def plot_shared_topomaps(
     contours: int = 4,
     cmap="RdBu_r",
     title: str = "Shared CorrCA topographies (pooled fit)",
+    panel_names: Optional[Sequence[str]] = None,
+    value_label: str = "ISC",
 ):
     """One row of shared channel maps, one column per component.
 
@@ -85,6 +87,9 @@ def plot_shared_topomaps(
     :param cmap: Colour map (a name or a ``Colormap``), on each panel's symmetric
         scale.
     :param title: Figure title, before the dataset label.
+    :param panel_names: Per map (indexed like *patterns*), its panel name; default
+        ``"CC k"``.
+    :param value_label: What *isc* holds, named in each panel title.
     :return: The figure, or ``None`` when *comp_indices* is empty.
     """
     from mne.viz import plot_topomap
@@ -112,8 +117,9 @@ def plot_shared_topomaps(
             contours=contours,
             image_interp=image_interp,
         )
+        name = f"{COMPONENT_PREFIX} {k + 1}" if panel_names is None else panel_names[k]
         axes[0, j].set_title(
-            f"{COMPONENT_PREFIX} {k + 1}\nISC {isc[k]:.3f}  (|max| {vlim:.3g})",
+            f"{name}\n{value_label} {isc[k]:.3f}  (|max| {vlim:.3g})",
             fontsize=8,
         )
     title = f"{title} — {label}"

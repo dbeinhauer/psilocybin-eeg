@@ -328,18 +328,21 @@ def plot_participant_courses(
     path,
     mask_labels=MASK_LABELS,
     close=True,
+    sharey="col",
 ):
     """Every participant's trial course, one row per condition, one column per source.
 
     Each thin line is one participant's median-over-trials course (the input to
     :func:`plot_courses`); the bold black line is their mean, the centre line of that
     figure. A participant keeps one colour and dash pattern in every panel, so their
-    two conditions can be followed down a column. Panels in a column share a y scale.
+    two conditions can be followed down a column.
 
     :param course: condition -> ``(participants, len(labels), times)``.
     :param labels: Row names of *course*'s second axis.
     :param participants: Names of *course*'s first axis, in order.
     :param sources: The *labels* drawn, one column each.
+    :param sharey: ``"col"`` (default): a source's conditions share a y scale;
+        ``"row"``: a condition's sources do, so the sources compare within it.
     :return: The figure (closed unless ``close=False``).
     """
     columns = [labels.index(s) for s in sources]
@@ -351,7 +354,7 @@ def plot_participant_courses(
         len(sources),
         figsize=(4.8 * len(sources) + 1.6, 3.4 * len(conditions)),
         sharex=True,
-        sharey="col",
+        sharey=sharey,
         squeeze=False,
     )
     for r, cond in enumerate(conditions):

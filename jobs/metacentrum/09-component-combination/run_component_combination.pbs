@@ -1,0 +1,171 @@
+#!/bin/bash
+#PBS -N PSILO_COMPONENT_COMBINATION_09
+#PBS -l walltime=0:20:00
+#PBS -l select=1:ncpus=2:mem=100gb:scratch_local=100gb
+#PBS -m ae
+#PBS -j oe
+
+# ===========================================================================
+# run_component_combination.pbs
+#   The best equal-weight mix of CorrCA components for the 40 Hz ASSR. READ-ONLY.
+#   Stage 09
+#
+# USAGE   (bash run_component_combination.pbs --help prints this block)
+#   qsub run_component_combination.pbs
+#       the tracks run at N_PCA=5, separation only (LAMBDAS=0), signed mixes
+#   qsub -v LAMBDAS="0 0.5 1" run_component_combination.pbs
+#       also trade in the Placebo 40 Hz value
+#   qsub -v RUNS="tracks separate",N_PCA=10 -l walltime=6:00:00 run_component_combination.pbs
+#       several runs and another component count (about 1-1.5 h per run at
+#       N_PCA=5; N_PCA=10 reads 29,524 mixes, use SIGNS=plus to keep it short)
+#   qsub -v BAND=30-50hz run_component_combination.pbs
+#       the gamma-band stores
+#
+# PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
+#   RUNS       [tracks]  which stage-06b runs, any of: tracks (time-axis join),
+#                        separate (subject-axis join), placebo_fit /
+#                        psilocybin_fit (filters fitted on one condition; the
+#                        swap null is then approximate)
+#   N_PCA      [5]       the component count of the stores read
+#   BAND       []        empty = broadband store; or a band token, e.g. 30-50hz
+#   LAMBDAS    [0]       score = mean(Placebo - Psilocybin) + λ mean(Placebo)
+#   SIGNS      [both]    both: each component enters with +1, 0 or -1;
+#                        plus: +1 or 0
+#   DRAW_TOP   [3]       the best this many mixes per grid cell and λ are drawn
+#   NULL       [1]       1: the selection-aware swap null and leave-one-out;
+#                        0: skip both
+# END USAGE
+#
+# WHAT IT DOES
+#
+# scripts/run_component_combination.py, once per run in RUNS, on that run's
+# full fit (full montage, raw power):
+#
+#   1. Every CorrCA filter is scaled to [-1, 1]; every signed subset of them
+#      is averaged into one mixed filter, and every mix is read like an SNR-grid
+#      row (median over trials of the baseline-normalised 40 Hz response; 40 Hz
+#      bin and 35-45 Hz, windows 0-0.5 s and 0.2-0.5 s).
+#   2. Each mix is scored by mean(Placebo - Psilocybin) + λ mean(Placebo) and
+#      the best is taken, with its in-sample Wilcoxon, the exact swap null
+#      (all 2^P condition relabellings, the pick redone in each) and the
+#      leave-one-participant-out read.
+#   3. Per grid cell and λ, its best DRAW_TOP mixes, titled by their combination,
+#      are read again at every frequency: the trial courses (time-resolved SNR)
+#      beside the binary ASSR mask, filter / pattern topomaps, and onset-averaged
+#      and whole-recording TF maps.
+#
+# Needs, for each run at N_PCA, the stage-06b store (the run's fit job). The
+# consistency check also reads that store's SNR grid values; missing, it is
+# skipped with a warning. A missing store skips only its run.
+#
+# OUTPUT
+#   results/assr/component_combination__<variant>__<spectrum|band>__pca<N>{.csv,__best.csv,.npz}
+#   plots/09-component-combination/<Join>_ASSR/<spectrum>/<variant>/pca_<N>/
+#       <selection>/<window>/mix_landscape.png, selection_null__lambda_<λ>.png,
+#           leave_one_out__lambda_<λ>.png, and per λ lambda_<λ>__*:
+#           mix_membership, trial_course_by_{source,participant},
+#           mixed_{filter,pattern}_topomap, condition_mean_tf_maps{,_onset},
+#           participants/
+#
+# RESOURCES
+#   The 40 Hz pass reads only the 40 Hz bins (~10 min per run at N_PCA=5). The
+#   drawn-mix pass reads every bin of one participant at a time (~2 GB float32
+#   plus its z-scored copy) and keeps the drawn mixes' projections (~1-2 GB per
+#   condition), well below mem=100gb. Walltime 3 h covers about two runs at
+#   N_PCA=5. numpy z-scoring is single-threaded; projections use BLAS (2 threads).
+# ===========================================================================
+
+# --help: print the USAGE block above and exit, without submitting or running
+# anything (bash <this job>.pbs --help).
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    sed -n '/^# USAGE/,/^# END USAGE/{/^# END USAGE/d;s/^# \{0,1\}//;p}' "$0"
+    exit 0
+fi
+
+set -e
+
+cleanup() {
+  echo "Running clean_scratch at $(date)"
+  clean_scratch
+}
+trap cleanup EXIT
+
+echo "Task started at $(date)"
+
+PROJECT_NAME="psilocybin-eeg"
+SERVER_LOCATION="praha1"
+DATADIR="/storage/$SERVER_LOCATION/home/$USER/$PROJECT_NAME"
+SIF_IMAGE="/storage/$SERVER_LOCATION/home/$USER/singularity-images/psilo_music_new.sif"
+
+export TMPDIR=$SCRATCHDIR
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+
+test -n "$SCRATCHDIR" || {
+  echo >&2 "SCRATCHDIR is not set!"
+  exit 1
+}
+
+cd "$DATADIR" || {
+  echo >&2 "Failed to enter DATADIR"
+  exit 1
+}
+
+cd "$SCRATCHDIR"
+
+RUNS="${RUNS:-tracks}"
+N_PCA="${N_PCA:-5}"
+BAND="${BAND:-}"
+LAMBDAS="${LAMBDAS:-0}"
+SIGNS="${SIGNS:-both}"
+DRAW_TOP="${DRAW_TOP:-3}"
+NULL="${NULL:-1}"
+echo "runs: $RUNS, PCA dimensions: $N_PCA, band: ${BAND:-broadband}, lambdas: $LAMBDAS, signs: $SIGNS, drawn: $DRAW_TOP, null: $NULL"
+
+# The runner heredoc below is quoted, so these are read from the container
+# environment at run time rather than substituted here.
+for NAME in RUNS N_PCA BAND LAMBDAS SIGNS DRAW_TOP NULL; do
+    export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
+done
+
+cat << 'EOF' > run_inside.sh
+#!/bin/bash
+set -e
+source /opt/myproject/.venv/bin/activate
+
+DATA_DIR="/mnt/data/processed"
+
+EXTRA=()
+[[ -n "${BAND:-}" ]] && EXTRA+=(--band "$BAND")
+[[ "${NULL:-1}" == "0" ]] && EXTRA+=(--no_null)
+
+echo "=== component combination: ${RUNS:-tracks} at $(date) ==="
+python /mnt/scripts/run_component_combination.py \
+    --experiment assr \
+    --runs ${RUNS:-tracks} \
+    --music_type ASSR \
+    --n_pca "${N_PCA:-5}" \
+    --lambdas ${LAMBDAS:-0} \
+    --signs "${SIGNS:-both}" \
+    --draw_top "${DRAW_TOP:-3}" \
+    --halfwidths 0 5 \
+    --stimulus_intervals 0:0.5 0.2:0.5 \
+    --contrast_alternative greater \
+    "${EXTRA[@]}" \
+    --store_dir "$DATA_DIR" \
+    --wavelet_data_dir "$DATA_DIR" \
+    --results_dir /mnt/results/assr \
+    --save_dir /mnt/plots
+EOF
+
+chmod +x run_inside.sh
+
+echo "Running inside Singularity at $(date)"
+
+singularity exec --nv -B "$DATADIR":/mnt "$SIF_IMAGE" bash run_inside.sh || {
+    echo >&2 "Python script failed"
+    exit 1
+}
+
+echo "Task finished at $(date)"
+
+clean_scratch
