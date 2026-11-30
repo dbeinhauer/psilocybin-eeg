@@ -499,9 +499,11 @@ def run(args: argparse.Namespace) -> None:
             raise ValueError("The conditions' raw arrays differ in their channels.")
         channels = names
     n_times = {
-        c: raws[c].shape[-1]
-        if args.n_times is None
-        else min(args.n_times, raws[c].shape[-1])
+        c: (
+            raws[c].shape[-1]
+            if args.n_times is None
+            else min(args.n_times, raws[c].shape[-1])
+        )
         for c in all_conditions
     }
     geometry = {

@@ -1416,10 +1416,12 @@ def write_corrca_influence(
     logger: logging.Logger,
     refit_path: Path | None = None,
     refit_subset_sizes: Sequence[int] = (),
-    onset_maps: Callable[
-        [np.ndarray], tuple[np.ndarray, Sequence[str], Sequence[str] | None] | None
-    ]
-    | None = None,
+    onset_maps: (
+        Callable[
+            [np.ndarray], tuple[np.ndarray, Sequence[str], Sequence[str] | None] | None
+        ]
+        | None
+    ) = None,
 ) -> None:
     """Leave-one-participant-out influence of a stage-06b fit: tables, figures and log
     lines, all in ``<out_dir>/influence/``.

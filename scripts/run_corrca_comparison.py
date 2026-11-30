@@ -502,9 +502,11 @@ def read_store(reading: FitReading, n: int) -> None:
     inputs = {
         condition: TfInput(
             participants[condition],
-            results.times_for(condition)
-            if results.segment_conditions
-            else np.asarray(results.times, dtype=float),
+            (
+                results.times_for(condition)
+                if results.segment_conditions
+                else np.asarray(results.times, dtype=float)
+            ),
             results.stimulus_onsets(condition),
         )
         for condition in by_condition
@@ -927,9 +929,11 @@ def run(args: argparse.Namespace) -> None:
             n,
             isc=[r.fit_isc for r in stored],
             reference_r=[
-                None
-                if r is first or r.channels != first.channels
-                else matched_component_correlation(first.maps[kind], r.maps[kind])
+                (
+                    None
+                    if r is first or r.channels != first.channels
+                    else matched_component_correlation(first.maps[kind], r.maps[kind])
+                )
                 for r in stored
             ],
             title=f"{title}: {what}, each panel on its own scale",
@@ -942,7 +946,9 @@ def run(args: argparse.Namespace) -> None:
     band_note, band_edges = "", []
     if cache_freqs is not None:
         projected = {r.fit.entry for r in readings if r.tf_inputs and r.tf_whole}
-        on_broadband = [e for e in entries if e.band is not None and e.label in projected]
+        on_broadband = [
+            e for e in entries if e.band is not None and e.label in projected
+        ]
         # Only an edge inside the cache's grid separates in-band from out-of-band rows.
         band_edges = sorted(
             {
