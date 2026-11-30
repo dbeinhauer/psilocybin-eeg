@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import multiprocessing.connection
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, NamedTuple, Sequence
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -31,6 +32,7 @@ from src.definitions.fields import (
     SingleDataMetadata,
     FrequencyBandNames,
     AnalysisVariants,
+    IvaVariants,
 )
 from src.definitions.constants import ProjectPaths
 from src.definitions.frequency import (
@@ -39,8 +41,26 @@ from src.definitions.frequency import (
     WAVELET_N_FREQS,
 )
 import numpy as np
+import pandas as pd
 from scipy.stats import circmean
 
+from src.analysis.corrca import (
+    ANCHOR_STRENGTH_FLOOR,
+    CorrcaDecomposition,
+    CorrcaResult,
+    INFLUENCE_Z_THRESHOLD,
+    MIN_RELATIVE_INFLUENCE,
+    JackknifeStatistics,
+    anchor_component_signs,
+    annotate_influence,
+    channel_corrca_influence,
+    channel_jackknife_statistics,
+    leave_subsets_out,
+    map_influence,
+    subset_refit_filters,
+    condition_isc,
+    paired_condition_test,
+)
 from src.analysis.data_representations import (
     subset as data_subset,
     AnalysisData,
@@ -71,6 +91,12 @@ from src.visualization.isc_plots import (
     plot_multiscale_sliding_window_isc,
     plot_band_multiscale_sliding_window_isc,
 )
+from src.visualization.corrca_plots import (
+    plot_condition_isc,
+    plot_participant_heldout_isc,
+    plot_participant_influence,
+    plot_shared_topomaps,
+)
 from src.visualization.mean_variance_plots import (
     plot_timeseries,
     plot_variance_distribution,
@@ -88,6 +114,7 @@ from src.visualization.wavelet_plots import (
     plot_wavelet_topomap_isc,
 )
 
+from src.io.saving import save_npz_atomic
 from src.io.wavelet_store import (
     REPRESENTATIONS,
     WaveletSet,
@@ -97,7 +124,10 @@ from src.io.wavelet_store import (
     wavelet_root,
     write_wavelet_subject,
 )
-from src.preprocessing.stimulus_alignment import apply_keep_segments_to_array
+from src.preprocessing.stimulus_alignment import (
+    ResampledPlan,
+    apply_keep_segments_to_array,
+)
 
 if TYPE_CHECKING:
     from src.analysis.summary import EEGSummarizedAnalyzer
@@ -235,6 +265,1419 @@ def add_iva_store_args(parser: argparse.ArgumentParser) -> None:
             "computed values bit-exact."
         ),
     )
+
+
+# ──────────────────────────────────────────────────────────────────────
+# CorrCA condition comparison (stage 06b)
+# ──────────────────────────────────────────────────────────────────────
+
+#: Sign note printed on every stage-06b figure when the anchor was applied.
+CORRCA_ALIGNMENT_NOTE = (
+    "mean(shared topography over ASSR electrodes) > 0, one sign per component"
+)
+#: The same when the montage carries no anchor electrode.
+CORRCA_ALIGNMENT_NOTE_NONE = "fit orientation (no ASSR anchor electrode present)"
+
+#: Stage directory of every stage-06b figure, the fits' and the SNR grid's alike.
+CORRCA_STAGE_DIR = "06b-corrca-condition-comparison"
+#: The fits on one real condition alone: one store per condition, and one plot
+#: subdirectory per condition below the variant's directory.
+_INDIVIDUAL_FITS = (
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS,
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_ROI,
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_NON_ROI,
+)
+_INDIVIDUAL_LOG_FITS = (
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG,
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG_ROI,
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG_NON_ROI,
+)
+CORRCA_INDIVIDUAL_VARIANTS = (*_INDIVIDUAL_FITS, *_INDIVIDUAL_LOG_FITS)
+#: Every stage-06b run fits three times, in this order: the full montage, then the
+#: ASSR electrodes alone, then every other electrode — each cut BEFORE the z-scoring.
+#: Keyed by the full fit; the ``*_log`` keys are the same runs on ``log10`` power.
+CORRCA_FITS = {
+    IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE: (
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE,
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_ROI,
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS: (
+        IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS,
+        IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_ROI,
+        IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS: _INDIVIDUAL_FITS,
+    IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_LOG: (
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_LOG,
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_LOG_ROI,
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_LOG_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_LOG: (
+        IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_LOG,
+        IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_LOG_ROI,
+        IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_LOG_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG: _INDIVIDUAL_LOG_FITS,
+    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT: (
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ROI,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG: (
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG_ROI,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT: (
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT,
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_ROI,
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG: (
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG,
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG_ROI,
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG_NON_ROI,
+    ),
+}
+#: The log-power counterpart of each raw-power run, keyed by the full fit.
+CORRCA_LOG_OF = {
+    IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE: (
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_LOG
+    ),
+    IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS: IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_LOG,
+    IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS: (
+        IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG
+    ),
+    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT: IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG,
+    IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT: (
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG
+    ),
+}
+#: The subject-axis join's runs by the condition their filters are fitted on: ``None``
+#: fits on every recording, a condition on its recordings alone, every recording of
+#: both conditions read through the filters either way.
+CORRCA_SEPARATE_FIT_RUNS = {
+    None: IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE,
+    ConditionVariants.PLACEBO: IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT,
+    ConditionVariants.PSILOCYBIN: IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT,
+}
+#: Every variant fitted on ``log10`` power, whose readers must take the log too.
+CORRCA_LOG_VARIANTS = frozenset(
+    variant for full in CORRCA_LOG_OF.values() for variant in CORRCA_FITS[full]
+)
+#: Each fit's twin on the other power scale (raw <-> log), on the same electrode cut:
+#: the fit whose filters the ``swapped_filter`` reading applies to this fit's input.
+CORRCA_SWAPPED_OF = {
+    a: b
+    for raw, log in CORRCA_LOG_OF.items()
+    for pair in zip(CORRCA_FITS[raw], CORRCA_FITS[log])
+    for a, b in (pair, pair[::-1])
+}
+#: Label of the swapped-filter reading: figure prefix and SNR-grid signal variant.
+CORRCA_SWAPPED_READING = "swapped_filter"
+
+
+class CorrcaFit(NamedTuple):
+    """One fit of a stage-06b run, as :func:`run_corrca_fits` hands it over."""
+
+    variant: IvaVariants
+    #: ``(S, C, F, T)`` the fit's input, prepared (log, standardised) and cut.
+    data: np.ndarray
+    #: ``Info`` of the kept channels.
+    info: object
+    #: ``"full"``, ``"roi"`` or ``"non_roi"``: which electrodes the fit sees.
+    channels: str
+    log_power: bool
+
+
+def corrca_run_plan(
+    full: IvaVariants, args: argparse.Namespace
+) -> list[tuple[IvaVariants, str, bool]]:
+    """``(variant, channels, log_power)`` of every fit of a run, in run order.
+
+    Full montage, then the same on log power, then the ROI and non-ROI cuts, then
+    their log-power twins. Only the full montage on raw power runs by default;
+    ``--log_power``, ``--roi_fit`` and ``--non_roi_fit`` add the others (a log-power
+    cut needs both its flags).
+
+    :param full: The raw-power full fit, a key of :data:`CORRCA_LOG_OF`.
+    """
+    raw, log = CORRCA_FITS[full], CORRCA_FITS[CORRCA_LOG_OF[full]]
+    plan = [
+        (raw[0], "full", False),
+        (log[0], "full", True),
+        (raw[1], "roi", False),
+        (raw[2], "non_roi", False),
+        (log[1], "roi", True),
+        (log[2], "non_roi", True),
+    ]
+    wanted = {"full": True, "roi": args.roi_fit, "non_roi": args.non_roi_fit}
+    return [
+        (variant, channels, log_power)
+        for variant, channels, log_power in plan
+        if wanted[channels] and (args.log_power or not log_power)
+    ]
+
+
+def add_corrca_fit_selection_args(parser: argparse.ArgumentParser) -> None:
+    """The opt-in fits beside the full montage on raw power, the one run by default.
+
+    Shared by the fit scripts (which fit them) and the readers (which read their
+    stores), so one set of flags serves both steps of a job.
+    """
+    parser.add_argument(
+        "--log_power",
+        action="store_true",
+        help=(
+            "Add the log-power fits ('*_log' variants: log10 of the wavelet power "
+            "taken BEFORE any z-scoring), for every electrode cut selected."
+        ),
+    )
+    parser.add_argument(
+        "--roi_fit",
+        action="store_true",
+        help=(
+            "Add the fit on the binary ASSR ROI alone (the channel axis cut to the "
+            "electrodes of config/assr_electrodes/ BEFORE the z-scoring), the '_roi' "
+            "variant."
+        ),
+    )
+    parser.add_argument(
+        "--non_roi_fit",
+        action="store_true",
+        help=(
+            "Add the fit on every electrode BUT the ASSR ones (cut BEFORE the "
+            "z-scoring), the '_non_roi' variant."
+        ),
+    )
+
+
+#: Most components any stage-06b figure draws, whatever ``--n_pca``: every table
+#: still covers every component.
+MAX_DRAWN_COMPONENTS = 5
+
+
+def drawn_components(
+    n_components: int,
+    requested: Sequence[int] | None = None,
+    *,
+    logger: logging.Logger | None = None,
+) -> list[int]:
+    """0-based components a figure draws: *requested* (1-based) or every one, at most
+    :data:`MAX_DRAWN_COMPONENTS`.
+
+    :raises ValueError: If a requested component is outside ``1..n_components``.
+    """
+    if requested is None:
+        indices = list(range(n_components))
+    else:
+        indices = [int(k) - 1 for k in requested]
+        outside = [k + 1 for k in indices if not 0 <= k < n_components]
+        if outside:
+            raise ValueError(f"--components {outside} are outside 1..{n_components}.")
+    if len(indices) > MAX_DRAWN_COMPONENTS and logger is not None and requested:
+        logger.warning(
+            f"{len(indices)} components requested; figures draw the first "
+            f"{MAX_DRAWN_COMPONENTS}."
+        )
+    return indices[:MAX_DRAWN_COMPONENTS]
+
+
+#: Plot label of those fits, the counterpart of a join's ``JoinedTracks``.
+CORRCA_INDIVIDUAL_LABEL = "IndividualConditions"
+#: Plot label of the subject-axis join fitted on one condition alone, by that
+#: condition. Its store stays under ``JoinedSeparate``, the join whose rows it holds;
+#: only its figures move.
+CORRCA_FIT_CONDITION_LABELS = {
+    ConditionVariants.PLACEBO: "JoinedPlaceboFitted",
+    ConditionVariants.PSILOCYBIN: "JoinedPsilocybinFitted",
+}
+#: Every variant of those runs (each fit and its log twin) -> its plot label.
+CORRCA_CONDITION_FIT_LABEL_OF = {
+    variant: CORRCA_FIT_CONDITION_LABELS[condition]
+    for condition, full in CORRCA_SEPARATE_FIT_RUNS.items()
+    if condition is not None
+    for variant in (*CORRCA_FITS[full], *CORRCA_FITS[CORRCA_LOG_OF[full]])
+}
+
+
+def corrca_plots_dir(
+    variant: IvaVariants,
+    condition: ConditionVariants,
+    music_type: MusicTypeVariants,
+    *,
+    band: str | None,
+    n_pca: int,
+    root: Path | None,
+) -> Path:
+    """Where a stage-06b fit draws, and the SNR grid read off its store draws too.
+
+    A join draws under its own label, ``<Join>_<music>/<spectrum>/<variant>/pca_<n>/``;
+    an individual-condition fit under :data:`CORRCA_INDIVIDUAL_LABEL`, with its
+    condition one level below the variant,
+    ``.../corrca_channel_individual_conditions/<Condition>/pca_<n>/``; a join fitted on
+    one condition under its :data:`CORRCA_FIT_CONDITION_LABELS` label, though its store
+    is the join's.
+
+    :param condition: The store's condition: the join, or the one real condition.
+    :param band: Band token, ``None`` for broadband.
+    :param root: Plot root; ``None`` uses the project's ``plots/``.
+    :return: The directory, which is not created.
+    """
+    spectrum = (
+        SpectrumTypeVariants.BROADBAND if band is None else SpectrumTypeVariants.BANDS
+    )
+    if variant in CORRCA_INDIVIDUAL_VARIANTS:
+        label, analysis_type = (
+            CORRCA_INDIVIDUAL_LABEL,
+            f"{variant.value}/{condition.value}",
+        )
+    elif variant in CORRCA_CONDITION_FIT_LABEL_OF:
+        label, analysis_type = CORRCA_CONDITION_FIT_LABEL_OF[variant], variant.value
+    else:
+        label, analysis_type = condition.value, variant.value
+    return ProjectPaths.analysis_plots_dir(
+        CORRCA_STAGE_DIR,
+        f"{label}_{music_type.value}",
+        spectrum=spectrum.value,
+        analysis_type=analysis_type,
+        n_pca=n_pca,
+        root=root,
+    )
+
+
+def stored_corrca_fit(
+    args: argparse.Namespace,
+    condition: ConditionVariants,
+    variant: IvaVariants,
+    music_type: MusicTypeVariants,
+    band: str | None,
+    *,
+    participants: Sequence[str],
+    subject_conditions: Sequence[str],
+    channel_names: Sequence[str],
+    n_times: int,
+    label: str,
+    logger: logging.Logger,
+) -> tuple[CorrcaDecomposition, str] | None:
+    """A stored stage-06b fit, read back in place of refitting it.
+
+    Only with ``--skip_stored --store_components``, and only when the store exists.
+    The returned decomposition carries what the fit would: the oriented sources and
+    per-recording patterns, and the shared filters, patterns and ISC, so every figure
+    is drawn exactly as after a fresh fit.
+
+    :param participants: Participant per row of the loaded data, in row order.
+    :param subject_conditions: Condition per row of the loaded data.
+    :param channel_names: Channels of the loaded data the fit would see.
+    :param n_times: Time length of the loaded data the fit would see.
+    :return: ``(decomposition, alignment_note)``, or ``None`` when the run must fit.
+    :raises ValueError: If the store was fitted on other data than the loaded one —
+        another cohort, channel set or time extent. The store name does not record
+        them, so a mismatch means a trimmed run wrote it: refit (``FORCE_FIT=1``) or
+        point the run at another ``--store_dir``.
+    """
+    from src.io.iva_store import iva_results_path, load_iva_components
+
+    if not (args.skip_stored and args.store_components):
+        return None
+    store_dir = None if args.store_dir is None else Path(args.store_dir)
+    path = iva_results_path(
+        ExperimentNames(args.experiment),
+        condition,
+        variant,
+        music_type,
+        band,
+        args.n_pca,
+        processed_data_dir=store_dir,
+    )
+    if not path.exists():
+        logger.info(f"[{label}] fitting {variant.value}: no store at {path}")
+        return None
+    stored = load_iva_components(path)
+    mismatch = {
+        name: (got, want)
+        for name, got, want in (
+            ("participants", list(stored.participants), list(participants)),
+            (
+                "conditions",
+                list(stored.subject_conditions),
+                list(subject_conditions),
+            ),
+            ("channels", list(stored.channel_names), list(channel_names)),
+            ("time samples", stored.tf_maps.shape[-1], n_times),
+        )
+        if got != want
+    }
+    if mismatch:
+        raise ValueError(
+            f"[{label}] {path} was not fitted on the loaded data (store vs loaded: "
+            f"{mismatch}). Refit it (FORCE_FIT=1, i.e. drop --skip_stored) or use "
+            "another --store_dir."
+        )
+    extras = stored.extras
+    model = CorrcaResult(
+        filters=np.asarray(extras["corrca_filters"], dtype=float),
+        patterns=np.asarray(extras["corrca_shared_patterns"], dtype=float),
+        isc=np.asarray(extras["corrca_fit_isc"], dtype=float),
+        n_retained=int(extras["corrca_n_retained"]),
+        gamma=float(extras["corrca_gamma"]),
+    )
+    anchored = str(extras.get("polarity_anchor", np.asarray("none"))) != "none"
+    logger.info(f"[{label}] --skip_stored: {variant.value} read from {path}, not refit")
+    return (
+        CorrcaDecomposition(
+            model=model,
+            sources=np.asarray(stored.tf_maps, dtype=float),
+            patterns=np.asarray(stored.channel_patterns, dtype=float),
+        ),
+        CORRCA_ALIGNMENT_NOTE if anchored else CORRCA_ALIGNMENT_NOTE_NONE,
+    )
+
+
+def add_corrca_condition_args(parser: argparse.ArgumentParser) -> None:
+    """Add the arguments both stage-06b scripts share.
+
+    Mirrors the stage-06 IVA scripts' interface, minus the IVA optimiser settings and
+    plus ``--gamma``, so a run moves between the two stages by changing the script.
+
+    :param parser: Parser to extend.
+    """
+    parser.add_argument(
+        "--experiment",
+        choices=[e.value for e in ExperimentNames],
+        default=ExperimentNames.PSILO_MUSIC.value,
+        help="Which experiment dataset to analyse.",
+    )
+    parser.add_argument(
+        "--music_type",
+        nargs="+",
+        choices=[mt.value for mt in MusicTypeVariants],
+        default=None,
+        help=(
+            "One or more music types, each analysed in its own run. When omitted, "
+            "defaults to CLASSIC + PSYTRANCE for psilo_music and ASSR for assr."
+        ),
+    )
+    parser.add_argument(
+        "--conditions",
+        nargs="+",
+        choices=[c.value for c in REAL_CONDITIONS],
+        default=[c.value for c in REAL_CONDITIONS],
+        help="Conditions to join, in block order and figure-row order.",
+    )
+    parser.add_argument(
+        "--n_pca",
+        type=int,
+        default=5,
+        help=(
+            "Dimension of the pooled within-subject covariance subspace the shared "
+            "filters are sought in, i.e. the number of components. Must be ≤ the "
+            "number of channels."
+        ),
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=0.0,
+        help=(
+            "Shrinkage of the pooled within-subject covariance toward a scaled "
+            "identity, in [0, 1]. 0 relies on the --n_pca truncation alone."
+        ),
+    )
+    parser.add_argument(
+        "--components",
+        type=int,
+        nargs="+",
+        default=None,
+        help=(
+            "1-based component numbers to draw ('CC <k>'). Defaults to all; figures "
+            "draw at most the first 5."
+        ),
+    )
+    parser.add_argument(
+        "--n_pairs",
+        type=int,
+        default=None,
+        help="Keep only the first N matched participants, by ID. Defaults to all.",
+    )
+    parser.add_argument(
+        "--n_channels",
+        type=int,
+        default=None,
+        help="Keep only the first N channels. Defaults to all of them.",
+    )
+    parser.add_argument(
+        "--n_times",
+        type=int,
+        default=None,
+        help="Keep only the first N time samples (of each condition). Defaults to all.",
+    )
+    add_wavelet_grid_args(parser)
+    parser.add_argument(
+        "--wavelet_data_dir",
+        type=Path,
+        default=None,
+        help=(
+            "Base data directory holding the per-condition wavelet caches. The "
+            "'<experiment>/wavelets' suffix is appended automatically."
+        ),
+    )
+    parser.add_argument(
+        "--reuse_wavelets",
+        action="store_true",
+        help="Reuse the stored per-condition transforms when available.",
+    )
+    band_group = parser.add_mutually_exclusive_group()
+    band_group.add_argument(
+        "--band",
+        choices=[b.value for b in FrequencyBandNames],
+        default=None,
+        help=(
+            "Optional standard frequency band; the tensor is sliced to it BEFORE the "
+            "fit, and plots get a '<band>_' prefix under 'bands/'."
+        ),
+    )
+    band_group.add_argument(
+        "--band_range",
+        nargs=2,
+        type=float,
+        metavar=("LOW", "HIGH"),
+        default=None,
+        help="An explicit frequency window in Hz, sliced exactly as --band is.",
+    )
+    parser.add_argument(
+        "--skip_onset_average",
+        action="store_true",
+        help="Skip the stimulus-averaged TF comparison (skipped anyway without onsets).",
+    )
+    parser.add_argument(
+        "--min_onsets",
+        type=int,
+        default=5,
+        help="Minimum stimulus epochs that must fit before averaging over them.",
+    )
+    parser.add_argument(
+        "--no_difference_row",
+        action="store_true",
+        help="Omit the between-condition difference row from the condition-mean grids.",
+    )
+    parser.add_argument(
+        "--save_dir",
+        type=Path,
+        default=None,
+        help="Base directory for output plots. Defaults to the project plots/ root.",
+    )
+    add_iva_store_args(parser)
+    parser.add_argument(
+        "--skip_stored",
+        action="store_true",
+        help=(
+            "With --store_components, read each fit whose store already exists "
+            "instead of refitting it, and draw every figure from it as usual. A "
+            "store fitted on other data (cohort, channels, time extent) is refused."
+        ),
+    )
+    parser.add_argument(
+        "--n_jobs",
+        type=int,
+        default=1,
+        help="Number of parallel jobs for data loading.",
+    )
+    parser.add_argument(
+        "--coordinate_system",
+        default=CoordinateSystems.HYDROGEL_257_NO_FIDUCIALS.value,
+        help="Montage the ASSR electrode mask is read for.",
+    )
+    parser.add_argument(
+        "--lenient_mask",
+        action="store_true",
+        help="Accept the intersection when anchor electrodes are missing.",
+    )
+    add_corrca_fit_selection_args(parser)
+    parser.add_argument(
+        "--parallel_fits",
+        type=float,
+        default=1.0,
+        help=(
+            "How many full-montage fits may run at once, each in its own process; a "
+            "ROI or non-ROI fit counts as its share of the channels. A running fit "
+            "holds about three copies of its input, so this is a memory budget. 1 "
+            "runs the fits one after another."
+        ),
+    )
+    parser.add_argument(
+        "--skip_influence",
+        action="store_true",
+        help=(
+            "Skip the leave-one-participant-out influence check (one CorrCA refit per "
+            "participant from one extra pass over the data): 'corrca_influence' and "
+            "'corrca_heldout_isc'."
+        ),
+    )
+    parser.add_argument(
+        "--refit_subset_sizes",
+        type=int,
+        nargs="*",
+        default=[1, 2, 3],
+        help=(
+            "With --store_components and two conditions, refit CorrCA without every "
+            "subset of this many participants (each size given) and store the refits' "
+            "filters beside the store, for the SNR grid's contrast robustness. Given "
+            "with no size, nothing is refitted. Part of the influence check, so "
+            "--skip_influence skips it too."
+        ),
+    )
+    parser.add_argument(
+        "--roi_masked",
+        action="store_true",
+        help=(
+            "Add the masked TF maps of the full fit: 'roi_masked_' (every filter "
+            "weight outside the ASSR electrodes zeroed) and 'non_roi_masked_' (the "
+            "ASSR electrodes zeroed instead), on the z-scored signal."
+        ),
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable DEBUG logging.",
+    )
+
+
+def assr_roi_channels(
+    info,
+    coordinate_system: CoordinateSystems,
+    *,
+    n_pca: int | None,
+    lenient_mask: bool,
+    label: str,
+    logger: logging.Logger,
+    complement: bool = False,
+) -> np.ndarray | None:
+    """Indices of the channels the ROI (or non-ROI) fit keeps, in montage order.
+
+    :param info: ``Info`` of the full montage.
+    :param n_pca: The fit's subspace dimension, which the cut must be able to hold.
+    :param complement: Every electrode BUT the ASSR ones, for the non-ROI fit.
+    :return: The kept indices; ``None`` (with a warning) when the montage has no ASSR
+        electrode or fewer than *n_pca* electrodes are kept.
+    """
+    from src.io.loading import assr_electrode_mask
+
+    names = list(info.ch_names)
+    try:
+        present = assr_electrode_mask(names, coordinate_system, strict=False)
+    except FileNotFoundError:
+        present = np.zeros(len(names), dtype=bool)
+    if not present.any():
+        logger.warning(f"[{label}] no ASSR electrode in this montage; no ROI fit.")
+        return None
+    mask = assr_electrode_mask(names, coordinate_system, strict=not lenient_mask)
+    keep = np.flatnonzero(~mask if complement else mask)
+    fit = "non-ROI fit" if complement else "ROI fit"
+    if n_pca is not None and n_pca > keep.size:
+        logger.warning(
+            f"[{label}] --n_pca {n_pca} exceeds the {keep.size} kept channel(s); no "
+            f"{fit}."
+        )
+        return None
+    logger.info(
+        f"[{label}] {fit}: {keep.size}/{mask.size} channel(s), cut before the z-scoring"
+    )
+    return keep
+
+
+def restrict_to_assr_roi(
+    data_4d: np.ndarray,
+    info,
+    coordinate_system: CoordinateSystems,
+    *,
+    n_pca: int | None,
+    lenient_mask: bool,
+    label: str,
+    logger: logging.Logger,
+    complement: bool = False,
+):
+    """The input of the ROI fit: a ``(S, C, F, T)`` tensor cut to the ASSR electrodes.
+
+    The cut comes before :func:`~src.analysis.corrca.decompose_channel_corrca`
+    z-scores the tensor, so the ROI is the whole channel space of the fit.
+
+    :param info: ``Info`` whose channels match the tensor's channel axis.
+    :return: ``(data_4d, info)`` on the kept electrodes, or ``None`` where
+        :func:`assr_roi_channels` keeps none.
+    """
+    import mne
+
+    keep = assr_roi_channels(
+        info,
+        coordinate_system,
+        n_pca=n_pca,
+        lenient_mask=lenient_mask,
+        label=label,
+        logger=logger,
+        complement=complement,
+    )
+    if keep is None:
+        return None
+    return data_4d[:, keep], mne.pick_info(info, keep)
+
+
+def run_corrca_fits(
+    raw_4d: np.ndarray,
+    info,
+    coordinate_system: CoordinateSystems,
+    full: IvaVariants,
+    args: argparse.Namespace,
+    *,
+    prepare: Callable[[np.ndarray, bool], np.ndarray],
+    run_fit: Callable[[CorrcaFit], None],
+    label: str,
+    logger: logging.Logger,
+) -> None:
+    """Run every fit of a stage-06b run through *run_fit*, in :func:`corrca_run_plan`
+    order.
+
+    All from the SAME loaded raw-power tensor. Each fit's input is made only when the
+    fit starts — cut to its electrodes first, then *prepare*-d. Cutting first is
+    exact: the log and the z-scoring both act per channel. A cut the montage cannot
+    hold is skipped with a warning (:func:`assr_roi_channels`).
+
+    ``--parallel_fits 1`` runs the fits one after another in this process. Above 1,
+    each fit runs in its own forked process, which reads the loaded tensor without
+    copying it, and fits start in plan order while the running ones weigh at most
+    ``--parallel_fits`` full montages: a cut fit weighs its share of the channels.
+    A fit holds about three copies of its prepared input at its peak (the input, its
+    z-scored copy and one temporary), so the budget is a memory budget. A failed fit
+    lets the running ones finish and starts no other, then raises.
+
+    :param raw_4d: ``(S, C, F, T)`` raw wavelet power on the full montage.
+    :param full: The raw-power full fit, a key of :data:`CORRCA_LOG_OF`.
+    :param prepare: ``(data, log_power) -> input``: ``log10`` when asked, then
+        whatever standardisation the join applies before the fit.
+    :param run_fit: Fits (or reads back), stores and draws one fit.
+    :raises RuntimeError: If a parallel fit's process fails.
+    """
+    import mne
+
+    fits = []
+    for variant, channels, log_power in corrca_run_plan(full, args):
+        keep = None
+        if channels != "full":
+            keep = assr_roi_channels(
+                info,
+                coordinate_system,
+                n_pca=args.n_pca,
+                lenient_mask=args.lenient_mask,
+                label=label,
+                logger=logger,
+                complement=channels == "non_roi",
+            )
+            if keep is None:
+                continue
+        fits.append((variant, channels, log_power, keep))
+
+    def _run(variant, channels, log_power, keep) -> None:
+        data, kept = raw_4d, info
+        if keep is not None:
+            data, kept = raw_4d[:, keep], mne.pick_info(info, keep)
+        run_fit(CorrcaFit(variant, prepare(data, log_power), kept, channels, log_power))
+
+    if args.parallel_fits <= 1:
+        for fit in fits:
+            _run(*fit)
+        return
+
+    n_full = len(info.ch_names)
+    budget = args.parallel_fits * n_full
+    weights = [n_full if keep is None else keep.size for *_, keep in fits]
+    # Fork: the children read raw_4d (and run_fit's closure) in place, unpickled.
+    context = multiprocessing.get_context("fork")
+    waiting, running, failed = list(range(len(fits))), {}, []
+    while waiting or running:
+        if failed:
+            waiting.clear()
+        # Start what the budget holds, skipping ahead past a fit too heavy for now; an
+        # idle run always takes the next fit, however heavy.
+        for index in list(waiting):
+            load = sum(weights[i] for i in running)
+            if running and load + weights[index] > budget:
+                continue
+            process = context.Process(target=_run, args=fits[index])
+            process.start()
+            running[index] = process
+            waiting.remove(index)
+            logger.info(
+                f"[{label}] started {fits[index][0].value} (pid {process.pid}); "
+                f"{len(running)} fit(s) running"
+            )
+        if not running:
+            break
+        multiprocessing.connection.wait([p.sentinel for p in running.values()])
+        for index, process in list(running.items()):
+            if process.is_alive():
+                continue
+            process.join()
+            del running[index]
+            if process.exitcode != 0:
+                failed.append(f"{fits[index][0].value} (exit code {process.exitcode})")
+    if failed:
+        raise RuntimeError(f"[{label}] fit(s) failed: {', '.join(failed)}")
+
+
+def standardise_joined_tracks(
+    data_4d: np.ndarray, boundaries: Sequence[int], zscore_mode: str
+) -> np.ndarray:
+    """The standardisation of the time-axis join, on an already joined raw array.
+
+    What :func:`~src.analysis.condition_tracks.concatenate_condition_tracks` does with
+    *zscore_mode*, applied after the fact, so one raw join can be prepared both on raw
+    and on log power.
+
+    :param boundaries: Segment edges, ``PairedConditionTracks.boundaries``.
+    :param zscore_mode: One of :data:`~src.analysis.condition_tracks.ZSCORE_MODES`.
+    """
+    from src.analysis.wavelet_ica import zscore_by_time
+
+    if zscore_mode == "per_condition":
+        return np.concatenate(
+            [
+                zscore_by_time(data_4d[..., start:stop])
+                for start, stop in zip(boundaries[:-1], boundaries[1:])
+            ],
+            axis=-1,
+        )
+    if zscore_mode == "joint":
+        return zscore_by_time(data_4d)
+    return data_4d
+
+
+#: Title note of each masked reading of the full fit, in drawing order.
+CORRCA_MASKED_READINGS = {
+    "roi_masked": "ROI-masked filter (weights outside the ASSR electrodes zeroed)",
+    "non_roi_masked": "non-ROI-masked filter (weights on the ASSR electrodes zeroed)",
+}
+
+
+def roi_masked_corrca_sources(
+    data_4d: np.ndarray,
+    model: CorrcaResult,
+    channel_names: Sequence[str],
+    coordinate_system: CoordinateSystems,
+    *,
+    lenient_mask: bool,
+    label: str,
+    logger: logging.Logger,
+    complement: bool = False,
+) -> np.ndarray | None:
+    """The fitted shared filter, restricted to the ASSR electrodes, on its own input.
+
+    Every filter weight outside the ROI is zeroed (not renormalised — the TF maps are
+    read for their structure, the SNR grid divides by each row's own baseline SD) and
+    the result applied to the tensor z-scored along time exactly as the fit z-scored
+    it. One subject at a time, so no second full z-scored copy is held.
+
+    :param data_4d: ``(S, C, F, T)`` the tensor the model was fitted on.
+    :param model: The oriented fit, so the masked sources carry its signs.
+    :param complement: Zero the ASSR electrodes instead, keeping the rest of the head
+        (the ``non_roi_masked`` reading); the two masked filters add up to the full one.
+    :return: ``(S, K, F, T)``, or ``None`` when the montage has no ASSR electrode.
+    """
+    from src.analysis.assr_trials import mask_weight_share, restrict_filters_to_mask
+    from src.io.loading import assr_electrode_mask
+
+    try:
+        present = assr_electrode_mask(
+            list(channel_names), coordinate_system, strict=False
+        )
+    except FileNotFoundError:
+        present = np.zeros(len(channel_names), dtype=bool)
+    if not present.any():
+        logger.warning(
+            f"[{label}] no ASSR electrode in this montage; no ROI-masked TF maps."
+        )
+        return None
+    mask = assr_electrode_mask(
+        list(channel_names), coordinate_system, strict=not lenient_mask
+    )
+    if complement:
+        mask = ~mask
+    filters = np.asarray(model.filters).T  # (K, C)
+    masked = restrict_filters_to_mask(filters, mask)
+    share = mask_weight_share(filters, mask)
+    logger.info(
+        f"[{label}] {'non-ROI' if complement else 'ROI'}-masked filter over "
+        f"{int(mask.sum())} electrode(s); |w| kept "
+        + ", ".join(f"CC {k + 1} {v:.0%}" for k, v in enumerate(share))
+    )
+    return project_corrca_sources(data_4d, masked)
+
+
+def project_corrca_sources(
+    data_4d: np.ndarray, filters: np.ndarray, *, dtype: np.dtype = np.float64
+) -> np.ndarray:
+    """``(K, C)`` *filters* applied to *data_4d* z-scored along time as the fit did.
+
+    One subject at a time, so no second full z-scored copy is held.
+
+    :param data_4d: ``(S, C, F, T)`` a fit's prepared input.
+    :param dtype: Of the result; ``float32`` halves it for many filters.
+    :return: ``(S, K, F, T)``.
+    """
+    from src.analysis.assr_trials import project_channels
+    from src.analysis.wavelet_ica import zscore_by_time
+
+    n_subjects, _n_channels, n_freqs, n_times = data_4d.shape
+    sources = np.empty((n_subjects, filters.shape[0], n_freqs, n_times), dtype)
+    for s in range(n_subjects):
+        sources[s] = project_channels(filters, zscore_by_time(data_4d[s : s + 1])[0])
+    return sources
+
+
+def read_corrca_filters(path: Path) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """``(channel_names, filters, shared_patterns)`` of a stage-06b store, both ``(K, C)``.
+
+    Reads only these arrays, not the store's sources.
+    """
+    with np.load(path, allow_pickle=False) as stored:
+        return (
+            [str(name) for name in stored["channel_names"]],
+            np.asarray(stored["extra__corrca_filters"], dtype=float).T,
+            np.asarray(stored["extra__corrca_shared_patterns"], dtype=float),
+        )
+
+
+def anchor_corrca_signs(
+    corrca: CorrcaDecomposition,
+    channel_names: Sequence[str],
+    coordinate_system: CoordinateSystems,
+    *,
+    lenient_mask: bool,
+    label: str,
+    logger: logging.Logger,
+    expect_anchor: bool = True,
+) -> tuple[CorrcaDecomposition, str, dict[str, np.ndarray]]:
+    """Orient each CorrCA component to the ASSR electrodes, once per component.
+
+    The shared pattern is made positive on average over the ASSR electrodes and the
+    sign applied to every recording alike — see
+    :func:`~src.analysis.corrca.anchor_component_signs` for why this differs from the
+    stage-06 correlation anchor. A montage without any anchor
+    electrode keeps the fit's own orientation (largest pattern weight positive), which
+    is still one consistent sign per component, so no group mean cancels.
+
+    :param expect_anchor: ``False`` for a fit cut to the non-ROI electrodes, which
+        has no anchor electrode by design, so its fallback is not warned about.
+    :return: ``(oriented, alignment_note, store_extras)``.
+    """
+    from src.io.loading import assr_electrode_mask
+
+    try:
+        present = assr_electrode_mask(channel_names, coordinate_system, strict=False)
+    except FileNotFoundError:
+        present = np.zeros(len(channel_names), dtype=bool)
+    if not present.any():
+        (logger.warning if expect_anchor else logger.info)(
+            f"[{label}] no anchor electrode of {coordinate_system.value} in this "
+            "montage; components keep the fit's orientation (largest shared-pattern "
+            "weight positive)."
+            + (" Check --coordinate_system." if expect_anchor else "")
+        )
+        return (
+            corrca,
+            CORRCA_ALIGNMENT_NOTE_NONE,
+            {"polarity_anchor": np.asarray("none")},
+        )
+
+    electrode_mask = assr_electrode_mask(
+        channel_names, coordinate_system, strict=not lenient_mask
+    )
+    oriented, flip, strength = anchor_component_signs(corrca, electrode_mask)
+    n_weak = int((strength < ANCHOR_STRENGTH_FLOOR).sum())
+    logger.info(
+        f"[{label}] ASSR-mask sign anchor (shared pattern mean over the mask): "
+        f"{int((flip < 0).sum())}/{flip.size} component(s) flipped; {n_weak}/"
+        f"{flip.size} decided on |mask mean| / RMS < {ANCHOR_STRENGTH_FLOOR}"
+    )
+    return (
+        oriented,
+        CORRCA_ALIGNMENT_NOTE,
+        {
+            "polarity_anchor": np.asarray("assr_mask_mean_shared"),
+            "polarity_anchor_flip": flip,
+            "polarity_anchor_strength": strength,
+        },
+    )
+
+
+def corrca_store_extras(
+    model: CorrcaResult, group_isc: pd.DataFrame, conditions: Sequence[str]
+) -> dict[str, np.ndarray]:
+    """The CorrCA-specific arrays a stage-06b run keeps beside its components.
+
+    :param model: The oriented CorrCA fit.
+    :param group_isc: First frame of :func:`~src.analysis.corrca.condition_isc`.
+    :param conditions: Condition order of the ``corrca_condition_isc`` rows.
+    :return: Store extras: the filters, shared patterns and fit ISC, the
+        regularisation, and the ``(conditions, K)`` per-condition ISC.
+    """
+    per_condition = np.stack(
+        [
+            group_isc[group_isc["condition"] == c].sort_values("component")["isc"]
+            for c in conditions
+        ]
+    )
+    return {
+        "corrca_filters": model.filters,
+        "corrca_shared_patterns": model.patterns,
+        "corrca_fit_isc": model.isc,
+        "corrca_gamma": np.asarray(model.gamma),
+        "corrca_n_retained": np.asarray(model.n_retained),
+        "corrca_condition_isc": per_condition,
+        "corrca_condition_isc_conditions": np.asarray(list(conditions), dtype=str),
+    }
+
+
+def log_corrca_conditions(
+    group_isc: pd.DataFrame,
+    tests: pd.DataFrame | None,
+    *,
+    label: str,
+    logger: logging.Logger,
+    component_prefix: str = "CC",
+) -> None:
+    """Log each component's per-condition ISC and paired test, one line each."""
+    for component, rows in group_isc.groupby("component"):
+        values = ", ".join(f"{r.condition} {r.isc:.4f}" for r in rows.itertuples())
+        line = f"[{label}] {component_prefix} {component}: ISC {values}"
+        if tests is not None:
+            test = tests[tests["component"] == component].iloc[0]
+            line += (
+                f"; paired LOO-ISC Δmedian {test.median_difference:+.4f} over "
+                f"{int(test.n_pairs)} participant(s), Wilcoxon p {test.p_value:.3g} "
+                "(uncorrected)"
+            )
+        logger.info(line)
+
+
+def write_corrca_condition_report(
+    model: CorrcaResult,
+    group_isc: pd.DataFrame,
+    participant_isc: pd.DataFrame,
+    tests: pd.DataFrame | None,
+    conditions: Sequence[str],
+    info,
+    n_channels: int,
+    comp_indices: Sequence[int],
+    *,
+    label: str,
+    alignment_note: str | None,
+    out_dir: Path,
+    prefix: str,
+) -> None:
+    """Write the CorrCA-only products of a stage-06b run: the ISC tables and figures.
+
+    Three CSVs (group ISC per condition, per-participant leave-one-out ISC, the paired
+    test) and two figures (the shared spatial filters and the per-condition
+    synchrony), all in *out_dir* beside the condition grids.
+    """
+    import matplotlib.pyplot as plt
+
+    group_isc.to_csv(out_dir / f"{prefix}corrca_condition_isc.csv", index=False)
+    participant_isc.to_csv(out_dir / f"{prefix}corrca_participant_isc.csv", index=False)
+    if tests is not None:
+        tests.to_csv(out_dir / f"{prefix}corrca_condition_isc_test.csv", index=False)
+
+    # The filter W itself: its weights on the time-z-scored power give the TF maps.
+    plot_shared_topomaps(
+        model.filters.T,
+        model.isc,
+        info,
+        n_channels,
+        comp_indices,
+        label=label,
+        alignment_note=alignment_note,
+        title="Shared CorrCA spatial filters W (applied to z-scored power)",
+        save_path=out_dir / f"{prefix}shared_spatial_topomap_filter.png",
+    )
+    plt.close("all")
+    plot_condition_isc(
+        group_isc,
+        participant_isc,
+        tests,
+        conditions,
+        comp_indices,
+        label=label,
+        fit_isc=model.isc,
+        save_path=out_dir / f"{prefix}corrca_condition_isc.png",
+    )
+    plt.close("all")
+
+
+#: Subdirectory of a stage-06b fit's plot directory holding the influence products.
+INFLUENCE_SUBDIR = "influence"
+
+
+def corrca_refit_path(store_path: Path) -> Path:
+    """The leave-subset-out refit filters written beside a stage-06b store."""
+    return store_path.with_name(f"{store_path.stem}__subset_refits.npz")
+
+
+def write_subset_refits(
+    stats: JackknifeStatistics,
+    model: CorrcaResult,
+    participants: Sequence[str],
+    sizes: Sequence[int],
+    *,
+    n_pca: int | None,
+    path: Path,
+    label: str,
+    logger: logging.Logger,
+) -> None:
+    """Refit CorrCA without every subset of participants of each size in *sizes*, and
+    write the refits' filters, matched and signed to *model*'s components.
+
+    The SNR grid reads them (``run_corrca_snr_grid.py``) to redo the condition
+    contrast on filters that never saw the left-out participants. A size leaving fewer
+    than two participants is dropped with a warning.
+
+    The file holds ``participants`` (one label per group, in group order),
+    ``subsets`` ``(R, max size)`` group indices padded with ``-1``, ``filters``
+    ``(R, C, K)``, ``pattern_r`` and ``filter_r`` ``(R, K)``, and ``full_filters``
+    ``(C, K)``, the fit they belong to.
+
+    :param stats: :func:`~src.analysis.corrca.channel_jackknife_statistics` of the
+        fit's input, with ``group_cross`` when a size exceeds one.
+    :param participants: Participant per data row; rows sharing one are left out
+        together, as in *stats*' groups.
+    """
+    n_groups = len(stats.groups)
+    usable = sorted({int(s) for s in sizes if 1 <= int(s) <= n_groups - 2})
+    skipped = sorted({int(s) for s in sizes} - set(usable))
+    if skipped:
+        logger.warning(
+            f"[{label}] {n_groups} participant(s): no refit leaving out {skipped}."
+        )
+    if not usable:
+        return
+    subsets = leave_subsets_out(n_groups, usable)
+    logger.info(
+        f"[{label}] leave-subset-out refits: "
+        + ", ".join(
+            f"{sum(len(s) == k for s in subsets)} leaving {k} out" for k in usable
+        )
+    )
+    refits = subset_refit_filters(stats, model, subsets, n_pca=n_pca, gamma=model.gamma)
+    padded = np.full((len(subsets), max(usable)), -1, dtype=np.int64)
+    for i, subset in enumerate(subsets):
+        padded[i, : len(subset)] = subset
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_npz_atomic(
+        path,
+        participants=np.asarray([str(participants[g[0]]) for g in stats.groups]),
+        subsets=padded,
+        filters=refits.filters,
+        pattern_r=refits.pattern_r,
+        filter_r=refits.filter_r,
+        full_filters=np.asarray(model.filters, dtype=float),
+    )
+    sizes_of = np.array([len(s) for s in subsets])
+    for k in usable:
+        r = refits.pattern_r[sizes_of == k]
+        logger.info(
+            f"[{label}] leave-{k}-out refits, topography |r| with the full fit per "
+            "component (median, min): "
+            + "; ".join(
+                f"CC {c + 1} {np.nanmedian(r[:, c]):.2f}, {np.nanmin(r[:, c]):.2f}"
+                for c in range(r.shape[1])
+            )
+        )
+    logger.info(f"[{label}] wrote {path}")
+
+
+#: Components every stability figure (influence, held-out ISC, SNR robustness) and its
+#: refits' onset maps draw: the leading CorrCA components, which carry the synchrony
+#: (fewer only when the fit has fewer); their tables keep all.
+STABILITY_COMPONENTS = 3
+
+
+def write_corrca_influence(
+    data_4d: np.ndarray,
+    model: CorrcaResult,
+    participants: Sequence[str],
+    conditions: Sequence[str] | None,
+    condition_order: Sequence[str],
+    *,
+    n_pca: int | None,
+    label: str,
+    out_dir: Path,
+    prefix: str,
+    logger: logging.Logger,
+    refit_path: Path | None = None,
+    refit_subset_sizes: Sequence[int] = (),
+    onset_maps: (
+        Callable[
+            [np.ndarray], tuple[np.ndarray, Sequence[str], Sequence[str] | None] | None
+        ]
+        | None
+    ) = None,
+) -> None:
+    """Leave-one-participant-out influence of a stage-06b fit: tables, figures and log
+    lines, all in ``<out_dir>/influence/``.
+
+    One CorrCA refit per participant, read on two signals, each giving
+    ``<stem>_influence.csv`` (every component), ``<stem>_influence.png`` (ISC and
+    topography each component loses without the participant) and
+    ``<stem>_heldout_isc.png`` (each recording's in-sample, held-out and own-pair
+    ISC), the figures for the leading :data:`STABILITY_COMPONENTS`:
+
+    - ``corrca`` — the whole recording, the samples the fit maximised;
+    - ``corrca_onset`` — with *onset_maps*, each recording's onset-locked,
+      trial-averaged TF map, as ``corrca_onset_condition_isc`` scores it: the full
+      fit's and every refit's filters are applied, the maps made, and their ISCs
+      compared.
+
+    Skipped with a warning when fewer than three participants leave nothing to refit
+    on.
+
+    :param data_4d: ``(S, C, F, T)`` the input the fit was made on (before its own
+        z-scoring), so the refits see what the fit saw.
+    :param participants: Participant per row; rows sharing one are left out together.
+    :param conditions: Condition per row (subject-axis join), or ``None`` when a row is
+        one participant.
+    :param condition_order: The conditions; the refits are written only for two.
+    :param refit_path: Where to write :func:`write_subset_refits`' filters (beside the
+        store, :func:`corrca_refit_path`), read by the SNR grid; ``None`` writes none.
+    :param refit_subset_sizes: How many participants each refit leaves out.
+    :param onset_maps: ``(M, C)`` filters → ``(maps (R, M, F, W), participant per
+        map, condition per map or None)``, the fit script's own onset average of
+        *data_4d* through them; ``None`` (or returning ``None``) skips the onset
+        reading.
+    """
+    if len(set(participants)) < 3:
+        logger.warning(
+            f"[{label}] {len(set(participants))} participant(s): leave-one-out "
+            "influence needs at least three; skipped."
+        )
+        return
+    logger.info(
+        f"[{label}] leave-one-participant-out influence: "
+        f"{len(set(participants))} refit(s)"
+    )
+    write_refits = (
+        refit_path is not None
+        and bool(refit_subset_sizes)
+        and len(list(condition_order)) == 2
+    )
+    stats = channel_jackknife_statistics(
+        data_4d,
+        participants,
+        group_cross=write_refits and max(refit_subset_sizes) > 1,
+    )
+    if write_refits:
+        write_subset_refits(
+            stats,
+            model,
+            participants,
+            refit_subset_sizes,
+            n_pca=n_pca,
+            path=refit_path,
+            label=label,
+            logger=logger,
+        )
+    influence = channel_corrca_influence(
+        data_4d,
+        model,
+        participants,
+        conditions,
+        n_pca=n_pca,
+        gamma=model.gamma,
+        stats=stats,
+    )
+    influence_dir = out_dir / INFLUENCE_SUBDIR
+    influence_dir.mkdir(parents=True, exist_ok=True)
+    shown = list(range(min(STABILITY_COMPONENTS, model.n_components)))
+    _write_influence_readouts(
+        influence,
+        shown,
+        label=label,
+        stem="corrca",
+        out_dir=influence_dir,
+        prefix=prefix,
+        logger=logger,
+    )
+    if onset_maps is None:
+        return
+
+    # One projection for the full fit's and every refit's leading components; the
+    # refits are matched and signed to the full fit's, so component k is k in each.
+    names = [participants[g[0]] for g in stats.groups]
+    refits = subset_refit_filters(
+        stats,
+        model,
+        leave_subsets_out(len(names), [1]),
+        n_pca=n_pca,
+        gamma=model.gamma,
+    )
+    n_shown = len(shown)
+    stacked = np.concatenate(
+        [
+            model.filters[:, shown],
+            *(refits.filters[i][:, shown] for i in range(len(names))),
+        ],
+        axis=1,
+    ).T
+    logger.info(
+        f"[{label}] onset-locked influence: {stacked.shape[0]} filter(s) through the "
+        "onset average"
+    )
+    made = onset_maps(stacked)
+    if made is None:
+        logger.info(f"[{label}] no onset-locked maps: no onset influence.")
+        return
+    maps, map_participants, map_conditions = made
+    map_participants = list(map_participants)
+    onset = annotate_influence(
+        map_influence(
+            maps[:, :n_shown],
+            {
+                name: maps[:, n_shown * (i + 1) : n_shown * (i + 2)]
+                for i, name in enumerate(names)
+            },
+            map_participants,
+            {name: refits.pattern_r[i, shown] for i, name in enumerate(names)},
+        ),
+        map_participants,
+        None if map_conditions is None else list(map_conditions),
+    )
+    _write_influence_readouts(
+        onset,
+        shown,
+        label=f"{label}, onset-locked TF maps",
+        stem="corrca_onset",
+        out_dir=influence_dir,
+        prefix=prefix,
+        logger=logger,
+    )
+
+
+def _write_influence_readouts(
+    influence: pd.DataFrame,
+    shown: Sequence[int],
+    *,
+    label: str,
+    stem: str,
+    out_dir: Path,
+    prefix: str,
+    logger: logging.Logger,
+) -> None:
+    """The influence table, one log line per drawn component and the two figures."""
+    import matplotlib.pyplot as plt
+
+    influence.to_csv(out_dir / f"{prefix}{stem}_influence.csv", index=False)
+    per_participant = influence.drop_duplicates(["participant", "component"])
+    for component, rows in per_participant.groupby("component"):
+        if component - 1 not in shown:
+            continue
+        top = rows.loc[rows["influence"].idxmax()]
+        weakest = (
+            rows.loc[rows["pattern_r"].idxmin()]
+            if rows["pattern_r"].notna().any()
+            else None
+        )
+        recordings = influence[influence["component"] == component]
+        outliers = ", ".join(rows.loc[rows["outlier"], "participant"]) or "none"
+        logger.info(
+            f"[{label}] CC {component} influence: largest ISC loss "
+            f"{top.influence:+.4f} ({top.participant}, "
+            f"{top.relative_influence:.0%} of the ISC, robust z "
+            f"{top.influence_z:.1f}), lowest topography r "
+            + (
+                "-"
+                if weakest is None
+                else f"{weakest.pattern_r:.2f} ({weakest.participant})"
+            )
+            + f"; median ISC in-sample {recordings.insample_isc.median():.4f} vs "
+            f"held-out {recordings.heldout_isc.median():.4f}; outliers (z > "
+            f"{INFLUENCE_Z_THRESHOLD}, >= {MIN_RELATIVE_INFLUENCE:.0%} of the ISC): "
+            f"{outliers}"
+        )
+    plot_participant_influence(
+        influence,
+        shown,
+        label=label,
+        save_path=out_dir / f"{prefix}{stem}_influence.png",
+    )
+    plt.close("all")
+    plot_participant_heldout_isc(
+        influence,
+        shown,
+        label=label,
+        save_path=out_dir / f"{prefix}{stem}_heldout_isc.png",
+    )
+    plt.close("all")
+
+
+def write_condition_isc(
+    sources_by_condition: Mapping[str, np.ndarray],
+    participants_by_condition: Mapping[str, Sequence[str]],
+    comp_indices: Sequence[int],
+    *,
+    stem: str,
+    component_prefix: str,
+    label: str,
+    out_dir: Path,
+    prefix: str,
+    logger: logging.Logger,
+) -> None:
+    """Per-condition synchrony of component maps: group ISC, per-participant
+    leave-one-out ISC and the paired Wilcoxon test
+    (:func:`~src.analysis.corrca.condition_isc`), written as
+    ``<prefix><stem>_condition_isc.png`` and three CSVs in *out_dir*.
+
+    Every trailing axis of a source counts as samples, so the score is whatever map is
+    passed: the whole-recording TF map, or the onset-locked trial average. For IVA,
+    each recording has its own demixing matrix and its own sign, so the scores depend
+    on the per-recording mask anchor: a recording flipped against the rest lands at a
+    negative leave-one-out ISC.
+
+    :param sources_by_condition: Condition → ``(P_c, K, F, T)`` oriented sources.
+    :param participants_by_condition: Condition → participant label per row.
+    :param comp_indices: 0-based components to draw.
+    :param stem: File stem, e.g. ``"iva"`` or ``"corrca_onset"``.
+    :param component_prefix: Panel label prefix, ``"IC"`` or ``"CC"``.
+    """
+    import matplotlib.pyplot as plt
+
+    conditions = list(sources_by_condition)
+    group_isc, participant_isc = condition_isc(
+        sources_by_condition, participants_by_condition
+    )
+    tests = (
+        paired_condition_test(participant_isc, conditions)
+        if len(conditions) == 2
+        else None
+    )
+    log_corrca_conditions(
+        group_isc, tests, label=label, logger=logger, component_prefix=component_prefix
+    )
+    base = f"{prefix}{stem}"
+    group_isc.to_csv(out_dir / f"{base}_condition_isc.csv", index=False)
+    participant_isc.to_csv(out_dir / f"{base}_participant_isc.csv", index=False)
+    if tests is not None:
+        tests.to_csv(out_dir / f"{base}_condition_isc_test.csv", index=False)
+    plot_condition_isc(
+        group_isc,
+        participant_isc,
+        tests,
+        conditions,
+        comp_indices,
+        label=label,
+        component_prefix=component_prefix,
+        save_path=out_dir / f"{base}_condition_isc.png",
+    )
+    plt.close("all")
 
 
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1243,6 +2686,58 @@ def _condition_participants(
     return [participant_label(pid) for pid in frame[SingleDataMetadata.PARTICIPANT_ID]]
 
 
+def _check_plan_against_concatenated(
+    label: str, plan: ResampledPlan, analyzer: EEGSummarizedAnalyzer
+) -> None:
+    """Refuse a store whose trials would not sit at the concatenated array's onsets.
+
+    Every reader cuts the store at the concatenated array's onsets file, so the two
+    must describe one time base: the same onsets, the same length.
+
+    :raises ValueError: If the onsets or the length differ.
+    """
+    onsets = getattr(analyzer, "stimulus_onsets", None)
+    if onsets is not None and not np.array_equal(
+        np.asarray(onsets), plan.aligned_onset_samples
+    ):
+        raise ValueError(
+            f"[{label}] the concatenated array's stimulus onsets differ from the "
+            "alignment plan's; the onsets file predates the plan-derived onsets. "
+            "Rebuild the concatenated arrays (--process_and_save) first."
+        )
+    data = getattr(analyzer, "data", None)
+    if data is not None and data.shape[-1] != plan.total_length:
+        raise ValueError(
+            f"[{label}] the store would be {plan.total_length} samples long but the "
+            f"concatenated array is {data.shape[-1]}; they are not on one time base."
+        )
+
+
+def _refuse_stale_subjects(
+    label: str,
+    wavelet_set: WaveletSet,
+    stored: Sequence[str],
+    expected_length: int | None,
+) -> None:
+    """Refuse stored subjects whose time axis is not the concatenated array's.
+
+    Stored subjects are reused, never recomputed, so a store cut on another
+    alignment would otherwise survive every re-run unnoticed.
+
+    :raises ValueError: If any stored subject has a different length.
+    """
+    if expected_length is None:
+        return
+    lengths = {p: wavelet_set.open(p).shape[-1] for p in stored}
+    stale = {p: n for p, n in lengths.items() if n != expected_length}
+    if stale:
+        raise ValueError(
+            f"[{label}] stored subject(s) {stale} do not have the concatenated "
+            f"array's {expected_length} samples: they were cut on another alignment. "
+            f"Remove {wavelet_set.directory} and re-run."
+        )
+
+
 def precompute_pre_alignment_wavelet_cache(
     analyzers: dict[str, "EEGSummarizedAnalyzer"],
     freqs: np.ndarray,
@@ -1287,14 +2782,22 @@ def precompute_pre_alignment_wavelet_cache(
             participant_label(pid)
             for pid in analyzer.filtered_df[SingleDataMetadata.PARTICIPANT_ID]
         ]
+        data = getattr(analyzer, "data", None)
+        expected_length = None if data is None else int(data.shape[-1])
 
         for representation in representations:
             try:
-                pending = find_wavelet_set(directory, representation, freqs).missing(
-                    participants
-                )
+                wavelet_set = find_wavelet_set(directory, representation, freqs)
             except FileNotFoundError:
                 pending = list(participants)
+            else:
+                pending = wavelet_set.missing(participants)
+                _refuse_stale_subjects(
+                    label,
+                    wavelet_set,
+                    [p for p in participants if p not in pending],
+                    expected_length,
+                )
             if not pending:
                 _logger.info(
                     f"[{label}] all {len(participants)} subject(s) already stored "
@@ -1306,13 +2809,14 @@ def precompute_pre_alignment_wavelet_cache(
                 f"[{label}] Pre-alignment wavelet ({representation}) for {pending}: "
                 "loading RAW_AFTER_ICA per subject …"
             )
-            # `segments` is indexed by this analyser's selection; `aligner` is fitted
-            # over the whole alignment cohort, so its own keep_segments must not be
-            # zipped with `arrays`.
-            arrays, segments, aligner, info = analyzer.load_pre_alignment_data(
+            # `segments` is indexed by this analyser's selection; `plan` covers the
+            # whole alignment cohort, so its own keep_segments must not be zipped
+            # with `arrays`.
+            arrays, segments, plan, info = analyzer.load_pre_alignment_data(
                 resample_freq=resample_freq,
                 n_jobs=n_jobs,
             )
+            _check_plan_against_concatenated(label, plan, analyzer)
             if len(arrays) != len(participants):
                 raise ValueError(
                     f"[{label}] {len(arrays)} recording(s) loaded for "

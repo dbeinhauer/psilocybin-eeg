@@ -3,6 +3,7 @@ Tests for scripts/analysis_common.py — argument parsing and workflow helpers.
 """
 
 import argparse
+from types import SimpleNamespace
 from unittest.mock import patch
 import runpy
 
@@ -16,6 +17,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from scripts.analysis_common import (
+    MAX_DRAWN_COMPONENTS,
+    corrca_run_plan,
+    drawn_components,
+    _check_plan_against_concatenated,
+    _refuse_stale_subjects,
     add_common_arguments,
     condition_index_mask,
     paired_subject_index,
@@ -23,16 +29,24 @@ from scripts.analysis_common import (
     participant_label,
     participant_labels,
     resolve_wavelet_dir,
+    restrict_to_assr_roi,
+    roi_masked_corrca_sources,
+    run_corrca_fits,
     run_wavelet_workflow,
     subject_conditions,
     wavelet_transform,
 )
+from src.analysis.corrca import CorrcaResult
+from src.preprocessing.stimulus_alignment import ResampledPlan
 from src.analysis.data_representations import AnalysisData, DataRepresentation
+from src.analysis.wavelet_ica import zscore_by_time
 from src.definitions.constants import ProjectPaths
 from src.definitions.fields import (
     AnalysisVariants,
     ConditionVariants,
+    CoordinateSystems,
     ExperimentNames,
+    IvaVariants,
     SingleDataMetadata,
 )
 from src.io.wavelet_store import find_wavelet_set
@@ -695,3 +709,227 @@ class TestSubjectConditionHelpers:
         df = pd.DataFrame({SingleDataMetadata.PARTICIPANT_ID: ["019", "024"]})
         with pytest.raises(ValueError, match="no CONDITION column"):
             subject_conditions(df, 2)
+
+
+class TestAssrRoiCorrca:
+    """The ROI cut before a CorrCA fit, and the fitted filter restricted to the ROI."""
+
+    # E4 and E5 are ASSR electrodes, E1-E3 are not.
+    CHANNELS = ["E1", "E4", "E2", "E5", "E3"]
+    ROI = [1, 3]
+
+    @pytest.fixture
+    def data(self):
+        return np.random.default_rng(0).gamma(2.0, size=(3, 5, 4, 50))
+
+    @staticmethod
+    def _kwargs(**extra):
+        import logging
+
+        return {
+            "coordinate_system": CoordinateSystems.HYDROGEL_257_NO_FIDUCIALS,
+            "lenient_mask": True,
+            "label": "test",
+            "logger": logging.getLogger("test"),
+            **extra,
+        }
+
+    def test_roi_cut_keeps_the_assr_electrodes_in_montage_order(self, data):
+        import mne
+
+        info = mne.create_info(self.CHANNELS, 250.0, "eeg")
+        cut, roi_info = restrict_to_assr_roi(data, info, **self._kwargs(n_pca=2))
+        assert roi_info.ch_names == ["E4", "E5"]
+        np.testing.assert_array_equal(cut, data[:, self.ROI])
+
+    def test_no_roi_fit_when_the_roi_cannot_hold_n_pca(self, data):
+        import mne
+
+        info = mne.create_info(self.CHANNELS, 250.0, "eeg")
+        assert restrict_to_assr_roi(data, info, **self._kwargs(n_pca=3)) is None
+
+    def test_no_roi_fit_without_an_assr_electrode(self, data):
+        import mne
+
+        info = mne.create_info(["Fz", "Cz", "Pz", "Oz", "T7"], 250.0, "eeg")
+        assert restrict_to_assr_roi(data, info, **self._kwargs(n_pca=1)) is None
+
+    def test_masked_sources_are_the_masked_filter_on_the_zscored_input(self, data):
+        rng = np.random.default_rng(1)
+        filters = rng.standard_normal((5, 2))
+        model = CorrcaResult(
+            filters=filters,
+            patterns=filters.T,
+            isc=np.array([0.5, 0.2]),
+            n_retained=2,
+            gamma=0.0,
+        )
+        sources = roi_masked_corrca_sources(
+            data, model, self.CHANNELS, **self._kwargs()
+        )
+        masked = np.zeros_like(filters)
+        masked[self.ROI] = filters[self.ROI]
+        expected = np.einsum("ck,scft->skft", masked, zscore_by_time(data))
+        np.testing.assert_allclose(sources, expected)
+
+    def test_non_roi_cut_keeps_every_other_electrode(self, data):
+        import mne
+
+        info = mne.create_info(self.CHANNELS, 250.0, "eeg")
+        cut, rest_info = restrict_to_assr_roi(
+            data, info, **self._kwargs(n_pca=3, complement=True)
+        )
+        assert rest_info.ch_names == ["E1", "E2", "E3"]
+        np.testing.assert_array_equal(cut, data[:, [0, 2, 4]])
+
+    def test_the_two_masked_readings_add_up_to_the_full_filter(self, data):
+        filters = np.random.default_rng(2).standard_normal((5, 2))
+        model = CorrcaResult(
+            filters=filters,
+            patterns=filters.T,
+            isc=np.array([0.5, 0.2]),
+            n_retained=2,
+            gamma=0.0,
+        )
+        readings = [
+            roi_masked_corrca_sources(
+                data, model, self.CHANNELS, **self._kwargs(complement=complement)
+            )
+            for complement in (False, True)
+        ]
+        full = np.einsum("ck,scft->skft", filters, zscore_by_time(data))
+        np.testing.assert_allclose(readings[0] + readings[1], full)
+
+    def test_no_masked_sources_without_an_assr_electrode(self, data):
+        model = CorrcaResult(
+            filters=np.ones((5, 1)),
+            patterns=np.ones((1, 5)),
+            isc=np.array([0.1]),
+            n_retained=1,
+            gamma=0.0,
+        )
+        names = ["Fz", "Cz", "Pz", "Oz", "T7"]
+        assert roi_masked_corrca_sources(data, model, names, **self._kwargs()) is None
+
+    def _run_fits(self, data, out_dir, parallel_fits, fail=None):
+        import mne
+
+        args = SimpleNamespace(
+            n_pca=2,
+            lenient_mask=True,
+            log_power=True,
+            roi_fit=True,
+            non_roi_fit=True,
+            parallel_fits=parallel_fits,
+        )
+
+        def run_fit(fit):
+            if fit.variant == fail:
+                raise RuntimeError("boom")
+            np.save(out_dir / f"{fit.variant.value}.npy", fit.data)
+
+        out_dir.mkdir()
+        run_corrca_fits(
+            data,
+            mne.create_info(self.CHANNELS, 250.0, "eeg"),
+            CoordinateSystems.HYDROGEL_257_NO_FIDUCIALS,
+            IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS,
+            args,
+            prepare=lambda d, log: np.log10(d) if log else d,
+            run_fit=run_fit,
+            label="test",
+            logger=self._kwargs()["logger"],
+        )
+        return {f.stem: np.load(f) for f in out_dir.glob("*.npy")}
+
+    def test_parallel_fits_run_the_same_fits_on_the_same_inputs(self, data, tmp_path):
+        in_turn = self._run_fits(data, tmp_path / "in_turn", parallel_fits=1)
+        parallel = self._run_fits(data, tmp_path / "parallel", parallel_fits=2)
+        assert len(in_turn) == 6
+        assert in_turn.keys() == parallel.keys()
+        for variant, inputs in in_turn.items():
+            np.testing.assert_array_equal(parallel[variant], inputs)
+        np.testing.assert_array_equal(
+            in_turn["corrca_channel_joined_tracks_log_roi"],
+            np.log10(data[:, self.ROI]),
+        )
+
+    def test_a_failed_parallel_fit_fails_the_run(self, data, tmp_path):
+        failing = IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS_LOG
+        with pytest.raises(RuntimeError, match=failing.value):
+            self._run_fits(data, tmp_path / "out", parallel_fits=2, fail=failing)
+
+
+class TestStoreTimeBaseChecks:
+    """The wavelet store must share the concatenated array's onsets and length."""
+
+    @staticmethod
+    def _plan(onsets=(25, 340, 659), total_length=1000):
+        return ResampledPlan(
+            sfreq=250.0,
+            keep_segments=[],
+            aligned_onset_samples=np.asarray(onsets),
+            total_length=total_length,
+        )
+
+    @staticmethod
+    def _analyzer(onsets=(25, 340, 659), n_times=1000):
+        return SimpleNamespace(
+            stimulus_onsets=np.asarray(onsets), data=np.zeros((2, 3, n_times))
+        )
+
+    def test_matching_time_base_passes(self):
+        _check_plan_against_concatenated("L", self._plan(), self._analyzer())
+
+    def test_differing_onsets_are_refused(self):
+        with pytest.raises(ValueError, match="onsets differ"):
+            _check_plan_against_concatenated(
+                "L", self._plan(), self._analyzer(onsets=(25, 341, 659))
+            )
+
+    def test_differing_length_is_refused(self):
+        with pytest.raises(ValueError, match="not on one time base"):
+            _check_plan_against_concatenated(
+                "L", self._plan(), self._analyzer(n_times=996)
+            )
+
+    @staticmethod
+    def _store(lengths):
+        return SimpleNamespace(
+            directory=Path("store"),
+            open=lambda participant: np.zeros((1, 1, lengths[participant])),
+        )
+
+    def test_stored_subjects_of_the_right_length_pass(self):
+        _refuse_stale_subjects("L", self._store({"019": 1000}), ["019"], 1000)
+
+    def test_stale_stored_subject_is_refused(self):
+        store = self._store({"019": 1000, "023": 996})
+        with pytest.raises(ValueError, match="another alignment"):
+            _refuse_stale_subjects("L", store, ["019", "023"], 1000)
+
+
+def test_only_the_full_raw_power_fit_runs_unless_others_are_asked_for():
+    full = IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE
+
+    def plan(**flags):
+        args = SimpleNamespace(log_power=False, roi_fit=False, non_roi_fit=False)
+        args.__dict__.update(flags)
+        return [variant for variant, _channels, _log in corrca_run_plan(full, args)]
+
+    assert plan() == [full]
+    assert plan(log_power=True) == [
+        full,
+        IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_LOG,
+    ]
+    # A log-power cut needs both of its flags.
+    assert plan(roi_fit=True) == [full, IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE_ROI]
+    assert len(plan(log_power=True, roi_fit=True, non_roi_fit=True)) == 6
+
+
+def test_figures_draw_at_most_five_components():
+    assert drawn_components(3) == [0, 1, 2]
+    assert drawn_components(20) == list(range(MAX_DRAWN_COMPONENTS))
+    assert drawn_components(20, [2, 7, 8, 9, 10, 11]) == [1, 6, 7, 8, 9]
+    with pytest.raises(ValueError, match="outside"):
+        drawn_components(3, [4])

@@ -201,6 +201,14 @@ def _column_limits(
     }
 
 
+def _weighting_note(equalize: bool) -> str:
+    return (
+        "equal-weighted participants"
+        if equalize
+        else "trial-normalised participants (baseline SD)"
+    )
+
+
 def _scale_note(n_conditions: int) -> str:
     """The suptitle clause describing the per-column colour limit.
 
@@ -236,7 +244,7 @@ def _decorate_tf(
         onset of a whole-recording map. Dropped entirely above
         :data:`MAX_TIME_MARKS`, where they merge into a wash.
     :param freq_marks: Frequencies (Hz) to mark with horizontal lines, e.g. the ASSR
-        stimulation frequency.
+        stimulation frequency. Marks outside the drawn frequency range are skipped.
     :param epoch_marks: Times (s) to mark prominently, e.g. ``[0.0, 0.5]`` for the
         stimulus onset and offset of an onset-averaged epoch. Not capped: these are
         paradigm geometry, so there are only ever a couple.
@@ -254,8 +262,11 @@ def _decorate_tf(
             lw=0.8,
             zorder=4,
         )
+    # A mark off the drawn band (40 Hz on a 1-30 Hz map) would stretch the axis to it.
+    low, high = sorted(ax.get_ylim())
     for mark in freq_marks or ():
-        ax.axhline(float(mark), color="green", ls=":", lw=0.9, zorder=3)
+        if low <= float(mark) <= high:
+            ax.axhline(float(mark), color="green", ls=":", lw=0.9, zorder=3)
     ax.tick_params(labelsize=6)
 
 
@@ -305,6 +316,7 @@ def plot_condition_mean_topomaps(
     label: str,
     show_difference: bool = True,
     alignment_note: Optional[str] = None,
+    component_prefix: str = "IC",
     save_path: Optional[Path] = None,
 ):
     """Condition-mean channel topographies: rows = conditions, columns = components.
@@ -333,6 +345,7 @@ def plot_condition_mean_topomaps(
     :param show_difference: Add the difference row when exactly two conditions are
         given. Ignored otherwise.
     :param alignment_note: What resolved the per-recording sign, named in the title.
+    :param component_prefix: Component label, e.g. ``"IC"`` (IVA) or ``"CC"`` (CorrCA).
     :param save_path: Optional output path.
     :return: The figure, or ``None`` when *comp_indices* is empty.
     :raises ValueError: If the shapes and the bookkeeping disagree.
@@ -391,7 +404,9 @@ def plot_condition_mean_topomaps(
                 contours=4,
             )
             if i == 0:
-                axes[i, j].set_title(f"IC {k + 1}\n(|max| {vlims[k]:.3g})", fontsize=8)
+                axes[i, j].set_title(
+                    f"{component_prefix} {k + 1}\n(|max| {vlims[k]:.3g})", fontsize=8
+                )
             elif is_difference:
                 axes[i, j].set_title(f"|max| {vlim:.3g}", fontsize=6)
         row_label = (
@@ -426,6 +441,9 @@ def plot_condition_mean_tf_maps(
     freq_marks: Optional[Sequence[float]] = None,
     epoch_marks: Optional[Sequence[float]] = None,
     alignment_note: Optional[str] = None,
+    component_prefix: str = "IC",
+    scale_indices: Optional[Sequence[int]] = None,
+    equalize: bool = True,
     save_path: Optional[Path] = None,
 ):
     """Condition-mean component TF maps: rows = conditions, columns = components.
@@ -451,6 +469,13 @@ def plot_condition_mean_tf_maps(
     :param epoch_marks: Prominent times (s) to mark, e.g. ``[0.0, 0.5]`` for the
         stimulus onset and offset of an onset-averaged epoch.
     :param alignment_note: What resolved the per-recording sign, named in the title.
+    :param component_prefix: Component label, e.g. ``"IC"`` (IVA) or ``"CC"`` (CorrCA).
+    :param scale_indices: Components each participant's equal-weighting scale is
+        measured over; ``None`` uses *comp_indices*. Pass every fitted component to
+        draw a subset of columns with the same group means as the full grid.
+    :param equalize: Rescale each participant to equal weight first. ``False`` for
+        maps already in a common unit (trial-normalised, baseline SD), which the
+        rescaling would undo.
     :param save_path: Optional output path.
     :return: The figure, or ``None`` when *comp_indices* is empty.
     :raises ValueError: If the shapes and the bookkeeping disagree.
@@ -469,7 +494,10 @@ def plot_condition_mean_tf_maps(
         return None
 
     conditions = list(conditions)
-    sources = equalize_subject_influence(sources, comp_indices)
+    if equalize:
+        sources = equalize_subject_influence(
+            sources, comp_indices if scale_indices is None else list(scale_indices)
+        )
     means = condition_component_means(sources, subject_conditions, conditions)
     rows = list(conditions)
     with_difference = show_difference and len(conditions) == 2
@@ -512,7 +540,9 @@ def plot_condition_mean_tf_maps(
                 epoch_marks=epoch_marks,
             )
             if i == 0:
-                axes[i, j].set_title(f"IC {k + 1}\n(|max| {vlims[k]:.3g})", fontsize=8)
+                axes[i, j].set_title(
+                    f"{component_prefix} {k + 1}\n(|max| {vlims[k]:.3g})", fontsize=8
+                )
             elif is_difference:
                 axes[i, j].set_title(f"|max| {vlim:.3g}", fontsize=6)
             if i == len(rows) - 1:
@@ -526,7 +556,7 @@ def plot_condition_mean_tf_maps(
 
     fig.suptitle(
         f"Condition-mean component TF maps — {label}\n"
-        f"{_scale_note(len(conditions))}  |  equal-weighted participants"
+        f"{_scale_note(len(conditions))}  |  {_weighting_note(equalize)}"
         f"{'' if alignment_note is None else f'  |  sign: {alignment_note}'}",
         fontsize=11,
     )
@@ -553,6 +583,7 @@ def plot_participant_condition_topomaps(
     prefix: str = "",
     show_condition_mean: bool = True,
     alignment_note: Optional[str] = None,
+    component_prefix: str = "IC",
 ) -> list[Path]:
     """One figure per component: every participant's topography, condition per row.
 
@@ -583,6 +614,7 @@ def plot_participant_condition_topomaps(
     :param prefix: Optional filename prefix (e.g. ``"alpha_"``).
     :param show_condition_mean: Append the per-condition mean column.
     :param alignment_note: What resolved the per-recording sign, named in the title.
+    :param component_prefix: Component label, e.g. ``"IC"`` (IVA) or ``"CC"`` (CorrCA).
     :return: One path per component, in *comp_indices* order.
     :raises ValueError: If the shapes and the bookkeeping disagree.
     """
@@ -684,7 +716,7 @@ def plot_participant_condition_topomaps(
             else f"one row ({conditions[0]}), column = participant (by ID)"
         )
         fig.suptitle(
-            f"IC {k + 1} — channel topography per participant — {label}\n"
+            f"{component_prefix} {k + 1} —channel topography per participant — {label}\n"
             f"{row_note}  |  "
             f"equal-weighted participants, shared |pattern| ≤ {vlim:.3g}"
             f"{'' if alignment_note is None else f'  |  sign: {alignment_note}'}",
@@ -692,7 +724,7 @@ def plot_participant_condition_topomaps(
         )
         path = (
             root_dir
-            / f"{prefix}condition_topomap_ic{k + 1:02d}_participants_{label}.png"
+            / f"{prefix}condition_topomap_{component_prefix.lower()}{k + 1:02d}_participants_{label}.png"
         )
         save_fig(fig, path)
         plt.close(fig)
@@ -721,6 +753,8 @@ def plot_participant_condition_tf_maps(
     freq_marks: Optional[Sequence[float]] = None,
     epoch_marks: Optional[Sequence[float]] = None,
     alignment_note: Optional[str] = None,
+    component_prefix: str = "IC",
+    equalize: bool = True,
 ) -> list[Path]:
     """One figure per component: every participant's TF map, condition per row.
 
@@ -747,6 +781,9 @@ def plot_participant_condition_tf_maps(
     :param epoch_marks: Prominent times (s) to mark, e.g. ``[0.0, 0.5]`` for the
         stimulus onset and offset of an onset-averaged epoch.
     :param alignment_note: What resolved the per-recording sign, named in the title.
+    :param component_prefix: Component label, e.g. ``"IC"`` (IVA) or ``"CC"`` (CorrCA).
+    :param equalize: Rescale each participant to equal weight first; ``False`` for maps
+        already in a common unit (trial-normalised, baseline SD).
     :return: One path per component, in *comp_indices* order.
     :raises ValueError: If the shapes and the bookkeeping disagree.
     """
@@ -764,7 +801,8 @@ def plot_participant_condition_tf_maps(
         return []
 
     conditions = list(conditions)
-    sources = equalize_subject_influence(sources, comp_indices)
+    if equalize:
+        sources = equalize_subject_influence(sources, comp_indices)
     participants, grid = participant_grid(
         subject_participants, subject_conditions, conditions
     )
@@ -851,7 +889,11 @@ def plot_participant_condition_tf_maps(
                 ax=axes.ravel().tolist(),
                 fraction=0.03,
                 pad=0.02,
-                label="source (a.u., per-participant scale)",
+                label=(
+                    "source (a.u., per-participant scale)"
+                    if equalize
+                    else "baseline SD"
+                ),
             )
         row_note = (
             "row = condition, column = participant (by ID)"
@@ -859,13 +901,16 @@ def plot_participant_condition_tf_maps(
             else f"one row ({conditions[0]}), column = participant (by ID)"
         )
         fig.suptitle(
-            f"IC {k + 1} — component TF map per participant — {label}\n"
+            f"{component_prefix} {k + 1} —component TF map per participant — {label}\n"
             f"{row_note}  |  "
-            f"equal-weighted participants, shared |source| ≤ {vlim:.3g}"
+            f"{_weighting_note(equalize)}, shared |source| ≤ {vlim:.3g}"
             f"{'' if alignment_note is None else f'  |  sign: {alignment_note}'}",
             fontsize=11,
         )
-        path = root_dir / f"{prefix}condition_tf_ic{k + 1:02d}_participants_{label}.png"
+        path = (
+            root_dir
+            / f"{prefix}condition_tf_{component_prefix.lower()}{k + 1:02d}_participants_{label}.png"
+        )
         save_fig(fig, path)
         plt.close(fig)
         written.append(path)
