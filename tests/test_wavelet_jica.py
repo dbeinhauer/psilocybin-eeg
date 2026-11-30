@@ -27,8 +27,7 @@ from src.analysis.wavelet_jica import (
     DEFAULT_SIGNAL_VARIANTS,
     IDENTITY_TOLERANCE,
     SIGNAL_VARIANTS,
-    VARIANT_RECIPE,
-    VARIANT_REFERENCE_FROM,
+    VARIANT_FILTER,
     VARIANT_UNITS,
     assemble_join,
     bootstrap_median_ci,
@@ -46,7 +45,7 @@ from src.definitions.fields import ConditionVariants
 P, C, F, T = 4, 6, 5, 80
 CONDITIONS = ["Placebo", "Psilocybin"]
 PARTICIPANTS = [f"PSI{i + 1:03d}" for i in range(P)]
-BOTH_JOINS = [ConditionVariants.JOINED, ConditionVariants.JOINED_TRACKS]
+BOTH_JOINS = [ConditionVariants.JOINED_SEPARATE, ConditionVariants.JOINED_TRACKS]
 
 
 def _raw(seed: int = 0, n_times: int = T) -> dict[str, np.ndarray]:
@@ -65,8 +64,8 @@ class TestAssembleJoin:
     @pytest.mark.parametrize("join", BOTH_JOINS)
     def test_block_axis_and_sample_axis_match_the_join(self, join):
         layout = assemble_join(_raw(), PARTICIPANTS, CONDITIONS, join)
-        expected_blocks = 2 * P if join is ConditionVariants.JOINED else P
-        expected_times = T if join is ConditionVariants.JOINED else 2 * T
+        expected_blocks = 2 * P if join is ConditionVariants.JOINED_SEPARATE else P
+        expected_times = T if join is ConditionVariants.JOINED_SEPARATE else 2 * T
         assert layout.n_blocks == expected_blocks
         assert layout.n_times == expected_times
         assert layout.matrix.shape == (F * expected_times, expected_blocks * C)
@@ -79,7 +78,7 @@ class TestAssembleJoin:
 
     def test_joined_gives_every_recording_its_own_block(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         first = layout.block_of(PARTICIPANTS[0], CONDITIONS[0])
         second = layout.block_of(PARTICIPANTS[0], CONDITIONS[1])
@@ -103,7 +102,7 @@ class TestAssembleJoin:
     def test_inputs_are_not_mutated(self):
         raw = _raw()
         before = {name: array.copy() for name, array in raw.items()}
-        assemble_join(raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED)
+        assemble_join(raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE)
         for name, array in raw.items():
             np.testing.assert_array_equal(array, before[name])
 
@@ -117,30 +116,34 @@ class TestAssembleJoin:
         assert layout.n_times == T + (T - 7)
 
     def test_unknown_join_is_refused(self):
-        with pytest.raises(ValueError, match="JOINED or JOINED_TRACKS"):
+        with pytest.raises(ValueError, match="JOINED_SEPARATE or JOINED_TRACKS"):
             assemble_join(_raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.PLACEBO)
 
     def test_missing_condition_is_refused(self):
         raw = _raw()
         del raw[CONDITIONS[1]]
         with pytest.raises(ValueError, match="No array supplied"):
-            assemble_join(raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED)
+            assemble_join(
+                raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
+            )
 
     def test_row_count_must_match_the_participant_labels(self):
         with pytest.raises(ValueError, match="participant label"):
             assemble_join(
-                _raw(), PARTICIPANTS[:-1], CONDITIONS, ConditionVariants.JOINED
+                _raw(), PARTICIPANTS[:-1], CONDITIONS, ConditionVariants.JOINED_SEPARATE
             )
 
     def test_disagreeing_channel_axes_are_refused(self):
         raw = _raw()
         raw[CONDITIONS[1]] = raw[CONDITIONS[1]][:, :-1]
         with pytest.raises(ValueError, match="non-time axes"):
-            assemble_join(raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED)
+            assemble_join(
+                raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
+            )
 
     def test_block_of_refuses_an_unknown_pair(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         with pytest.raises(KeyError, match="No channel block"):
             layout.block_of("PSI999", CONDITIONS[0])
@@ -159,14 +162,14 @@ class TestFitJointIca:
 
     def test_filter_and_pattern_are_a_pseudo_inverse_pair(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         result = fit_joint_ica(layout, n_ica=3, max_iter=200)
         assert result.identity_error() < IDENTITY_TOLERANCE
 
     def test_retained_variance_is_a_fraction(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         result = fit_joint_ica(layout, n_ica=3, max_iter=200)
         assert 0.0 < result.retained <= 1.0
@@ -184,7 +187,7 @@ class TestFitJointIca:
     def test_loading_is_proportional_to_the_squared_block_norm(self):
         """The claim the loading figures rest on: energy share == ||pattern block||^2."""
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         result = fit_joint_ica(layout, n_ica=3, max_iter=200)
         ratio = result.block_ic_energy / (result.patterns**2).sum(axis=2)
@@ -204,7 +207,7 @@ class TestFitJointIca:
         must be bounded by the FEATURE count, not the sample count.
         """
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         seen = []
         real_svd = scipy.linalg.svd
@@ -268,7 +271,7 @@ class TestFitJointIca:
 
     def test_n_ica_outside_the_feature_count_is_refused(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         with pytest.raises(ValueError, match="n_ica must be between"):
             fit_joint_ica(layout, n_ica=0)
@@ -277,7 +280,7 @@ class TestFitJointIca:
 
     def test_convergence_is_reported_not_hidden(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         # One iteration cannot converge, and the flag has to say so rather than the
         # warning being printed once and lost.
@@ -286,7 +289,7 @@ class TestFitJointIca:
 
 
 class TestOrientComponents:
-    def _fitted(self, join=ConditionVariants.JOINED):
+    def _fitted(self, join=ConditionVariants.JOINED_SEPARATE):
         layout = assemble_join(_raw(), PARTICIPANTS, CONDITIONS, join)
         return layout, fit_joint_ica(layout, n_ica=3, max_iter=200)
 
@@ -338,7 +341,7 @@ class TestRecordingOperators:
 
     def test_joined_gives_each_condition_its_own_operator(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         result = fit_joint_ica(layout, n_ica=3, max_iter=200)
         assert not np.array_equal(
@@ -362,7 +365,7 @@ class TestRecordingOperators:
 
     def test_a_mismatched_layout_is_refused(self):
         layout = assemble_join(
-            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED
+            _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
         )
         other = assemble_join(
             _raw(), PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_TRACKS
@@ -382,7 +385,7 @@ class TestSubspaceReference:
 
     MASK = np.array([True, True, False, False, True, False])  # 3 of C = 6 channels
 
-    def _fitted(self, join=ConditionVariants.JOINED, n_ica=3):
+    def _fitted(self, join=ConditionVariants.JOINED_SEPARATE, n_ica=3):
         layout = assemble_join(_raw(), PARTICIPANTS, CONDITIONS, join)
         return layout, fit_joint_ica(layout, n_ica=n_ica, max_iter=200)
 
@@ -477,7 +480,9 @@ class TestSubspaceReference:
         """A recording join gives each condition its own block; a time join does not."""
         raw = _raw()
         weights = self._weights()
-        joined = assemble_join(raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED)
+        joined = assemble_join(
+            raw, PARTICIPANTS, CONDITIONS, ConditionVariants.JOINED_SEPARATE
+        )
         result = fit_joint_ica(joined, n_ica=3, max_iter=200)
         rows = subspace_mask_rows(result, weights)
         reference = subspace_reference_rows(raw, joined, rows, [1], zscore=False)
@@ -534,71 +539,9 @@ class TestSharedUtilities:
         with pytest.raises(ValueError, match="'sem' or 'iqr'"):
             participant_spread(np.zeros((2, 3)), "stderr")
 
-    def test_every_signal_variant_has_units_and_a_recipe(self):
-        assert set(SIGNAL_VARIANTS) <= set(VARIANT_UNITS)
-        assert set(SIGNAL_VARIANTS) == set(VARIANT_RECIPE)
+    def test_every_signal_variant_has_units_and_a_filter(self):
+        assert set(SIGNAL_VARIANTS) == set(VARIANT_UNITS) == set(VARIANT_FILTER)
         assert set(DEFAULT_SIGNAL_VARIANTS) <= set(SIGNAL_VARIANTS)
-
-    def test_the_default_grid_covers_every_filter_by_signal_cell_that_exists(self):
-        """Three spatial filters x (raw | z-scored), minus the two cells that do not.
-
-        A restricted filter's weights presume the scaling they were fitted on, so the
-        masked pair reads the z-scored signal only — applying them to raw power would
-        weight each electrode by its own power level on top, which is the artefact the
-        equal-weight reference row exists to remove.
-        """
-        cells = {
-            (VARIANT_RECIPE[v]["filter"], VARIANT_RECIPE[v]["zscore"])
-            for v in DEFAULT_SIGNAL_VARIANTS
-        }
-        assert cells == {
-            ("own", False),
-            ("own", True),
-            ("mean", False),
-            ("mean", True),
-            ("masked", True),
-            ("mean_masked", True),
-        }
-
-    def test_every_default_cell_is_per_trial_baselined(self):
-        """That is what puts all four in the reference's units, so they compare."""
-        assert all(VARIANT_RECIPE[v]["baseline"] for v in DEFAULT_SIGNAL_VARIANTS)
-        # And the one variant that is not baselined is the one kept out of the default.
-        assert not VARIANT_RECIPE["zscored"]["baseline"]
-        assert "zscored" not in DEFAULT_SIGNAL_VARIANTS
-
-    def test_zscored_is_the_exact_component_and_prestim_is_not(self):
-        """The z-scored route applies the filter to the signal the fit actually saw."""
-        assert VARIANT_RECIPE["zscored"]["zscore"] is True
-        assert VARIANT_RECIPE["zscored_prestim"]["zscore"] is True
-        assert VARIANT_RECIPE["prestim"]["zscore"] is False
-
-    def test_every_baselined_variant_borrows_prestim_s_reference(self):
-        """The invariant the grid rests on: only the component moves between cells.
-
-        For a raw-signal variant the borrow is a no-op — the fixed rows do not depend
-        on the learned filter, so ``mean_prestim`` would recompute the identical
-        numbers — and it is declared anyway so the rule is stated once instead of
-        inferred per variant. ``zscored`` is excluded because it has no per-trial
-        baseline to put the borrowed rows in.
-        """
-        assert VARIANT_REFERENCE_FROM == {
-            "zscored_prestim": "prestim",
-            "mean_prestim": "prestim",
-            "mean_zscored_prestim": "prestim",
-            "masked_prestim": "prestim",
-            "mean_masked_prestim": "prestim",
-        }
-        assert set(VARIANT_REFERENCE_FROM) == {
-            v
-            for v in SIGNAL_VARIANTS
-            if VARIANT_RECIPE[v]["baseline"] and v != "prestim"
-        }
-        for variant, source in VARIANT_REFERENCE_FROM.items():
-            assert variant in SIGNAL_VARIANTS
-            assert source in SIGNAL_VARIANTS
-            assert VARIANT_RECIPE[variant]["baseline"]
-            assert not VARIANT_RECIPE[source]["zscore"]
 
 
 class TestCohortFilter:

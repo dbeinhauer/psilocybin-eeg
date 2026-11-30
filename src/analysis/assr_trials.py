@@ -76,6 +76,9 @@ FULL_MASK_LABEL = f"{BINARY_FILTER_LABEL} (full)"
 PCA_MASK_LABEL = f"{BINARY_FILTER_LABEL} (PCA)"
 PCA_Z_MASK_LABEL = f"{BINARY_FILTER_LABEL} (PCA, z)"
 MASK_LABELS = (FULL_MASK_LABEL, PCA_MASK_LABEL, PCA_Z_MASK_LABEL)
+#: The PCA operator on ``log10`` power, then z-scored: what a log-power decomposition
+#: (stage 06b ``*_log``) was handed. Only those read-outs add it, after the three.
+LOG_PCA_Z_MASK_LABEL = f"{BINARY_FILTER_LABEL} (log, PCA, z)"
 
 #: Filename-safe slug per reference row, so a figure written per reference says which
 #: one it is without a space or a comma in the path.
@@ -702,16 +705,17 @@ def epoch_geometry(
     """``(usable onsets, pre, post)`` for one recording's time axis.
 
     The paradigm decides the window (:class:`~src.definitions.constants.AssrEpoch`) and
-    the recording only *caps* it: ``post`` is shortened by the shortest inter-onset gap
-    so an epoch can never reach the next stimulus. Deriving the length from the observed
-    gap alone would make the window a property of whatever jitter the recording happened
-    to have rather than of the paradigm.
+    the recording only *caps* it: ``post`` is shortened to what the shortest inter-onset
+    gap leaves after the baseline, so no two epochs overlap. Deriving the length from
+    the observed gap alone would make the window a property of whatever jitter the
+    recording happened to have rather than of the paradigm.
 
     :param onsets: Onset sample indices, local to this time axis.
     :param n_times: Length of the time axis.
     :param sfreq: Sampling frequency in Hz.
     :return: The onsets falling inside the axis, and the pre/post sample counts.
-    :raises ValueError: If no onset falls inside the axis.
+    :raises ValueError: If no onset falls inside the axis, or the shortest gap cannot
+        hold the baseline plus the stimulus.
     """
     inside = np.asarray(onsets, dtype=int)
     inside = inside[(inside >= 0) & (inside < n_times)]
@@ -832,8 +836,8 @@ def roi_channelwise_snr(
 
        The divisor is pooled over trials rather than taken per trial, and that is not
        a detail. A
-       25-sample baseline SD varies about four times more than sampling theory predicts
-       (measured spread 63% against 14%), with a quarter of channel-trials landing below
+       25-sample (0.1 s) baseline SD varies about four times more than sampling theory
+       predicts (measured spread 63% against 14%), with a quarter of channel-trials landing below
        0.3x their pooled value. A channel that happens to be quiet before one onset is
        then divided by a spuriously small number, which inflates its **whole epoch** —
        so any slow post-stimulus drift becomes a large *sustained* deviation. Because
@@ -958,14 +962,14 @@ def baseline_normalise(
 
     The two halves of that ``z`` are estimated differently, and deliberately. The
     **mean** is taken per trial, because removing the slow drift in level between trials
-    is the whole point — and at 25 samples a mean is a well-behaved estimator (standard
-    error ``sd/5``, symmetric). The **SD** is pooled across trials, because at 25 samples
-    it is *not*: measured on this cohort it varies ~4x more than sampling theory allows,
+    is the whole point — and even at 25 samples a mean is a well-behaved estimator
+    (standard error ``sd/5``, symmetric). The **SD** is pooled across trials, because at
+    25 samples it is *not*: measured on this cohort's 0.1 s baseline it varies ~4x more than sampling theory allows,
     heavy-tailed, with a quarter of trials landing below 0.3x their pooled value. A trial
     that draws a quiet baseline is then divided by a spuriously small number, which
     inflates that trial's WHOLE epoch and turns any slow post-stimulus drift into a large
     sustained deviation. Pooling estimates the same quantity — the per-trial value is a
-    noisy draw from it — from ``trials x baseline samples`` instead of 25.
+    noisy draw from it — from ``trials x baseline samples`` instead of one trial's.
     * ``rel = x / baseline - 1`` — the relative change, as a readable percentage, but
       written only where the baseline is positive; every other trial is ``NaN``,
       deliberately, so a downstream mean cannot average a sign-flipped value. That makes
@@ -989,7 +993,7 @@ def baseline_normalise(
 
     baseline = array[..., mask].mean(axis=-1, keepdims=True)
     # The MEAN is per trial, the SD is pooled ACROSS trials — see the note above on why
-    # the two estimators are treated differently at 25 baseline samples.
+    # the two estimators are treated differently on a short baseline.
     per_trial = array[..., mask].std(axis=-1, ddof=1, keepdims=True)
     spread = np.sqrt((per_trial**2).mean(axis=-2, keepdims=True))
 
@@ -1001,6 +1005,41 @@ def baseline_normalise(
     usable = spread > 0
     z = np.where(usable, (array - baseline) / np.where(usable, spread, 1.0), np.nan)
     return z, rel, positive[..., 0]
+
+
+def baseline_tf_map(
+    sources: np.ndarray,
+    onsets: np.ndarray,
+    pre: int,
+    post: int,
+    baseline_mask: np.ndarray,
+) -> np.ndarray:
+    """A recording's onset-locked TF map in units of its own pre-stimulus SD.
+
+    Every trial of every ``(source, frequency)`` row is put through
+    :func:`baseline_normalise` — its own pre-stimulus mean subtracted, divided by the
+    pre-stimulus SD pooled over this recording's trials — and the median over trials
+    is kept: the SNR courses' reading, at every frequency. A scale applied to the whole
+    recording upstream (a per-condition z-score) cancels, so two recordings' maps
+    compare as SNRs whatever their sources' scales.
+
+    Beyond ``(K, F, T)`` the leading axis is taken one entry at a time — a recording
+    each — so only one recording's trials are ever held at once.
+
+    :param sources: ``(..., F, T)`` continuous sources, time last.
+    :param onsets: Onset sample indices on that time axis.
+    :param pre: Samples kept before each onset.
+    :param post: Samples kept after each onset.
+    :param baseline_mask: ``(pre + post,)`` mask of the pre-stimulus samples.
+    :return: ``(..., F, pre + post)`` median-over-trials map.
+    """
+    if np.ndim(sources) > 3:
+        return np.stack(
+            [baseline_tf_map(row, onsets, pre, post, baseline_mask) for row in sources]
+        )
+    trials, _ = cut_trials(sources, onsets, pre, post)  # (..., F, N, W)
+    z, _rel, _positive = baseline_normalise(trials, baseline_mask)
+    return np.median(z, axis=-2)
 
 
 # ---------------------------------------------------------------------------
@@ -1066,6 +1105,155 @@ def p_floor(n_participants: int, *, one_sided: bool = False) -> float:
     :return: The floor.
     """
     return (1.0 if one_sided else 2.0) / 2**n_participants
+
+
+#: Joins the labels of the participants a replicate leaves out.
+DROPPED_SEPARATOR = "+"
+
+
+def sign_test(differences: np.ndarray, alternative: str = "two-sided") -> float:
+    """Exact sign test of per-participant differences: how many point positive, not
+    how far.
+
+    :func:`paired_test` weighs each participant by the rank of ``|d|``, so a few large
+    differences can carry it while the direction is split across the group. The sign
+    test counts directions only, so a significant Wilcoxon beside a sign test far from
+    significance marks an effect resting on the size of a few participants'
+    differences. Zeros and non-finite values are dropped.
+
+    :return: The p-value, NaN when no difference is left.
+    """
+    from scipy.stats import binomtest
+
+    d = np.asarray(differences, dtype=float)
+    d = d[np.isfinite(d) & (d != 0)]
+    if d.size == 0:
+        return float("nan")
+    return float(
+        binomtest(int((d > 0).sum()), d.size, 0.5, alternative=alternative).pvalue
+    )
+
+
+def drop_participants(
+    differences: np.ndarray, participants: Sequence[str], sizes: Sequence[int]
+) -> list[tuple[tuple[str, ...], np.ndarray]]:
+    """The differences with every subset of each size in *sizes* left out.
+
+    :param differences: ``(P,)`` one per participant, in *participants* order.
+    :return: ``(left-out labels, remaining differences)`` per subset, smallest sizes
+        first.
+    """
+    import itertools
+
+    d = np.asarray(differences, dtype=float)
+    if d.shape != (len(participants),):
+        raise ValueError(
+            f"{d.shape} differences for {len(participants)} participant(s)."
+        )
+    out = []
+    for size in sorted({int(s) for s in sizes}):
+        for subset in itertools.combinations(range(len(participants)), size):
+            keep = np.ones(d.size, dtype=bool)
+            keep[list(subset)] = False
+            out.append((tuple(participants[i] for i in subset), d[keep]))
+    return out
+
+
+def replicate_tests(
+    replicates: Sequence[tuple[tuple[str, ...], np.ndarray]],
+    alternative: str = "two-sided",
+) -> pd.DataFrame:
+    """:func:`paired_test` and :func:`sign_test` of every replicate.
+
+    :param replicates: ``(left-out labels, differences)`` per replicate, e.g. from
+        :func:`drop_participants` or from refits that never saw the left-out ones.
+    :return: One row per replicate: ``k`` (how many were left out), ``dropped`` (their
+        labels joined by :data:`DROPPED_SEPARATOR`), ``n`` (finite differences left),
+        :func:`paired_test`'s columns (NaN with fewer than two left) and ``sign_p``.
+    """
+    rows = []
+    for dropped, d in replicates:
+        d = np.asarray(d, dtype=float)
+        n = int(np.isfinite(d).sum())
+        row = {"k": len(dropped), "dropped": DROPPED_SEPARATOR.join(dropped), "n": n}
+        if n >= 2:
+            row.update(paired_test(d, alternative))
+        else:
+            row.update(
+                {"median": np.nan, "effect": np.nan, "same sign": "", "p": np.nan}
+            )
+            row["alt"] = alternative
+        row["sign_p"] = sign_test(d, alternative)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def fragility(table: pd.DataFrame, full_p: float, alpha: float) -> int | None:
+    """Fewest left-out participants that change the verdict ``p < alpha``.
+
+    :param table: :func:`replicate_tests` rows; rows without a p-value are ignored.
+    :param full_p: The p-value with every participant in.
+    :return: The smallest ``k`` with a replicate on the other side of *alpha*, or
+        ``None`` when no replicate in *table* changes it.
+    """
+    tested = table[table["p"].notna()]
+    flips = tested[(tested["p"] < alpha) != (full_p < alpha)]
+    return int(flips["k"].min()) if len(flips) else None
+
+
+def replicate_summary(table: pd.DataFrame, full_p: float, alpha: float) -> pd.DataFrame:
+    """One row per subset size of :func:`replicate_tests` rows.
+
+    :return: ``k``, ``n_replicates``, ``n_tested`` (with a p-value), ``n_significant``
+        (``p < alpha``), ``n_flips`` (on the other side of *alpha* from *full_p*),
+        ``max_p`` and ``worst`` (the left-out labels at ``max_p``), ``min_median`` and
+        ``max_median`` (the range of the median difference).
+    """
+    rows = []
+    for k, group in table.groupby("k", sort=True):
+        tested = group[group["p"].notna()]
+        significant = tested["p"] < alpha
+        rows.append(
+            {
+                "k": int(k),
+                "n_replicates": len(group),
+                "n_tested": len(tested),
+                "n_significant": int(significant.sum()),
+                "n_flips": int((significant != (full_p < alpha)).sum()),
+                "max_p": float(tested["p"].max()) if len(tested) else np.nan,
+                "worst": (
+                    tested.loc[tested["p"].idxmax(), "dropped"] if len(tested) else ""
+                ),
+                "min_median": float(tested["median"].min()) if len(tested) else np.nan,
+                "max_median": float(tested["median"].max()) if len(tested) else np.nan,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def flip_shares(
+    table: pd.DataFrame,
+    participants: Sequence[str],
+    full_p: float,
+    alpha: float,
+    k: int,
+) -> dict[str, float]:
+    """Per participant, the share of the verdict-changing size-*k* replicates that
+    leave them out.
+
+    With ``P`` participants every one is left out by a ``k / P`` share of all size-*k*
+    subsets, which is the share to expect when no one in particular carries the
+    verdict; a participant far above it is among the few that do.
+
+    :return: Participant → share; all NaN when no size-*k* replicate changes the
+        verdict.
+    """
+    rows = table[(table["k"] == k) & table["p"].notna()]
+    flips = rows[(rows["p"] < alpha) != (full_p < alpha)]
+    if not len(flips):
+        return dict.fromkeys(participants, float("nan"))
+    left_out = [set(d.split(DROPPED_SEPARATOR)) for d in flips["dropped"]]
+    return {p: sum(p in s for s in left_out) / len(left_out) for p in participants}
 
 
 def condition_contrast(

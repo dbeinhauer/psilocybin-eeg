@@ -15,20 +15,30 @@ class AssrEpoch:
 
     Single source of truth for every onset-locked ASSR analysis, so the evoked
     epoch, the wavelet epoch and the onset-locked quality references all cut the
-    same window. The stimulus is a 500 ms train; the epoch keeps a short
-    pre-onset baseline and then the stimulus plus an equally long post-stimulus
-    interval, so a response outlasting the stimulus is still visible.
+    same window. The stimulus is a 500 ms train; the epoch keeps a pre-onset
+    baseline, then the stimulus and a post-stimulus interval, so a response
+    outlasting the stimulus is still visible.
 
-    Never derive the epoch length from the observed inter-onset gap alone: that
-    makes the window a property of whatever jitter the recording happened to
-    have rather than of the paradigm. Use :meth:`post_onset_samples`, which
-    applies the paradigm length and only *caps* it by the shortest gap.
+    The window is set HERE and nowhere else: :attr:`PRE_ONSET_S` is also the
+    continuous data the stimulus alignment keeps before every onset (its
+    ``keep_tail_sec``), so changing it re-cuts every product from ``RAW_CROPPED``
+    onwards (re-run the stimulus alignment and the wavelet store; the coarse crop
+    keeps 0.5 s before the first onset, which bounds it).
+
+    The baseline is fixed; the post-onset span is :attr:`POST_ONSET_S` at most and
+    otherwise whatever the shortest inter-onset gap leaves after the baseline
+    (:meth:`post_onset_samples`), so no two epochs overlap and none crosses a splice.
+    On the ASSR data (shortest aligned gap 1.247 s) that leaves ~0.947 s, so the
+    0.9 s span always fits. A gap that leaves less than the stimulus itself is
+    refused. The post-onset span is read at analysis time only: changing it needs no
+    re-alignment, only the analyses re-run.
     """
 
-    PRE_ONSET_S = 0.1  # Baseline kept before each onset (negative time).
+    PRE_ONSET_S = 0.3  # Baseline kept before each onset (negative time).
     STIMULUS_DURATION_S = 0.5  # Length of the stimulus train itself.
-    POST_STIMULUS_S = 0.5  # Interval kept after stimulus offset.
-    POST_ONSET_S = 1.0  # Total post-onset span (stimulus + post-stimulus).
+    # Longest interval kept after stimulus offset; shortened to fit the gap.
+    POST_STIMULUS_S = 0.4
+    POST_ONSET_S = STIMULUS_DURATION_S + POST_STIMULUS_S  # Longest post-onset span.
 
     # FALLBACK offset added to a stimulus marker annotation (``fam+``) to obtain
     # the acoustic onset of the train, used only for recordings absent from the
@@ -84,26 +94,37 @@ class AssrEpoch:
         Post-onset epoch length in samples, capped so epochs never overlap.
 
         :param sfreq: Sampling frequency in Hz.
-        :param min_gap: Shortest inter-onset gap in samples. When given and
-            shorter than the paradigm window, it caps the returned length so no
-            epoch reaches the next stimulus.
-        :return: Number of samples kept after each onset (at least 1).
-        :raises ValueError: If *min_gap* is not positive.
+        :param min_gap: Shortest inter-onset gap in samples. When given, the
+            post-onset span is capped at what the gap leaves after the baseline, so
+            the whole epoch (pre + post) fits inside it.
+        :return: Number of samples kept after each onset.
+        :raises ValueError: If *min_gap* is not positive, or leaves less than the
+            stimulus after the baseline.
         """
         post = int(round(AssrEpoch.POST_ONSET_S * sfreq))
         if min_gap is not None:
             if min_gap <= 0:
                 raise ValueError(f"min_gap must be positive; got {min_gap}.")
-            post = min(post, int(min_gap))
-        return max(1, post)
+            room = int(min_gap) - AssrEpoch.pre_onset_samples(sfreq)
+            stimulus = int(round(AssrEpoch.STIMULUS_DURATION_S * sfreq))
+            if room < stimulus:
+                raise ValueError(
+                    f"The shortest inter-onset gap of {min_gap} samples "
+                    f"({min_gap / sfreq:.3f} s) leaves {room} samples after the "
+                    f"{AssrEpoch.PRE_ONSET_S} s baseline, less than the "
+                    f"{AssrEpoch.STIMULUS_DURATION_S} s stimulus: the epochs would "
+                    "overlap. Shorten AssrEpoch.PRE_ONSET_S."
+                )
+            post = min(post, room)
+        return post
 
     @staticmethod
     def stimulus_mask(epoch_times: np.ndarray) -> np.ndarray:
         """
         Boolean mask selecting the stimulus interval of an epoch.
 
-        Restricting to the driven interval matters for steady-state measures: a
-        1 s epoch around a 500 ms stimulus is half silence, which dilutes any
+        Restricting to the driven interval matters for steady-state measures: the
+        post-onset window outlasts the 500 ms stimulus by silence, which dilutes any
         stimulus-locked estimate computed over the whole post-onset window.
 
         :param epoch_times: ``(win,)`` epoch times in seconds, ``0`` at onset.
@@ -149,9 +170,6 @@ class ProjectPaths:
     IVA_RESULTS_DIR_NAME = "iva_results"  # Subdirectory name, under an experiment's processed-data directory, holding the stored IVA component products (one sub-subdirectory per condition). See `src.io.iva_store`.
     MARKER_SHIFT_MAPPING_SUFFIX = "_time_shift.csv"  # Filename suffix, appended to the experiment name, of the per-recording stimulus-marker shift mapping in `PARTICIPANT_MAPPING_DIR`.
     PLOTS_PATH = PROJECT_ROOT / "plots"  # Path to all project plots.
-    RESULTS_DB_PATH = (
-        PROJECT_ROOT / "results_db"
-    )  # Path to the CSV results database for the Interactive Explorer.
     NOTEBOOKS_DIR = PROJECT_ROOT / "notebooks"  # Path to all project notebooks.
     EXCLUDED_PARTICIPANTS_DIR = (
         DATA_DIR / "excluded_participants"
@@ -214,7 +232,7 @@ class ProjectPaths:
 
         The store is split by condition one level down because a condition is the
         coarsest thing a decomposition is *of*: a run never mixes conditions except
-        through the virtual :attr:`~src.definitions.fields.ConditionVariants.JOINED`
+        through the virtual :attr:`~src.definitions.fields.ConditionVariants.JOINED_SEPARATE`
         and :attr:`~src.definitions.fields.ConditionVariants.JOINED_TRACKS` labels,
         which are themselves conditions here and get their own subdirectory.
 
@@ -234,6 +252,43 @@ class ProjectPaths:
         )
         store_root = root / experiment_name.value / ProjectPaths.IVA_RESULTS_DIR_NAME
         return store_root if condition is None else store_root / condition.value
+
+    @staticmethod
+    def analysis_plots_dir(
+        stage: str,
+        label: str,
+        *,
+        spectrum: str | None = None,
+        analysis_type: str | None = None,
+        n_pca: int | None = None,
+        root: Path | None = None,
+    ) -> Path:
+        """The canonical output directory for one analysis run's figures.
+
+        Every stage writes here, so a reader can find a figure without knowing which
+        script produced it::
+
+            plots/{stage}/{label}/{spectrum}/{analysis_type}/pca_{n}/
+
+        The trailing levels are optional and are simply omitted by a stage that has no
+        such dimension -- a run with no PCA step has no ``pca_`` level -- but the order
+        never changes, and nothing is written directly into an existing level.
+
+        :param stage: Numbered stage directory, e.g. ``"06-iva-condition-comparison"``.
+        :param label: Dataset label, e.g. ``"JoinedSeparate_ASSR"`` or ``"Placebo_CLASSIC"``.
+        :param spectrum: ``"broadband"`` or ``"bands"``; omitted when not applicable.
+        :param analysis_type: What was run, e.g. ``"assr_snr_grid"``.
+        :param n_pca: Component count, when the run has one.
+        :param root: Plot root; ``None`` uses the project's ``plots/``.
+        :return: The directory, which is not created.
+        """
+        path = (ProjectPaths.PLOTS_PATH if root is None else Path(root)) / stage / label
+        for level in (spectrum, analysis_type):
+            if level:
+                path = path / level
+        if n_pca is not None:
+            path = path / f"pca_{n_pca}"
+        return path
 
     @staticmethod
     def get_experiment_interim_dir(experiment_name: ExperimentNames) -> Path:

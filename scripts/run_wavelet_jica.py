@@ -3,7 +3,7 @@ CLI script reproducing the stage-07 joint-ICA (jICA) notebooks headlessly.
 
 Runs both halves of ``notebooks/07-ica-condition-comparison/`` in one pass:
 
-1. **The decomposition** (``wavelet_ica_channel_joined.ipynb`` /
+1. **The decomposition** (``wavelet_ica_channel_joined_separate.ipynb`` /
    ``wavelet_ica_channel_joined_tracks.ipynb``) — the component time-frequency maps,
    the per-recording channel topographies and the per-recording loading.
 2. **The 40 Hz read-out** (``ica_component_analysis.ipynb``) — the recovered filters
@@ -55,35 +55,19 @@ source rather than its own copy of the component, so a participant with a near-z
 loading has a near-noise time course and still carries full weight in every group
 statistic. The loading figures are what say which those are.
 
-The read-out runs a **(spatial filter x signal) grid** (``--signal_variants``), six
-cells by default, every one of them per-trial baselined so all six are in the same
-units and directly comparable — the IVA stage's grid cell for cell, so a row of either
-stage's CSV can be read against the other::
+The read-out runs two **signal variants** (``--signal_variants``), the IVA and CorrCA
+stages' two under the same names, so a row of either stage's CSV can be read against
+the other. Both apply a block's filter to the **z-scored** signal — exactly what the fit
+saw, so the per-block term IS the component — and reference every trial to its own
+pre-stimulus window:
 
-                          | raw wavelet power | z-scored (what the fit saw)
-    ----------------------+-------------------+-----------------------------
-    that block's filter   | prestim           | zscored_prestim
-    cohort-mean filter    | mean_prestim      | mean_zscored_prestim
-    ... ASSR electrodes   | -                 | masked_prestim
-    cohort mean, ASSR     | -                 | mean_masked_prestim
+* ``full`` — that block's own filter.
+* ``roi_masked`` — the same filter with every weight outside the ASSR electrodes zeroed,
+  which separates a better weighting *inside* the anchor area from access to signal
+  *outside* it.
 
-Down one axis: applying the filter to raw power drops the per-channel ``1/sd``
-weighting the fit folded in, so it *approximates* the component, while the z-scored
-half reads exactly the signal the fit saw and so IS the component. Down the other: the
-cohort-mean filter is one operator shared by everybody, built by averaging the
-unit-normalised per-block topographies over both conditions and inverting
-(:func:`~src.analysis.wavelet_jica.cohort_mean_pattern`,
-:func:`~src.analysis.wavelet_jica.cohort_mean_filter`). It exists because a
-per-recording filter spends ``C`` parameters rediscovering a stereotyped topography and
-the variance of that estimate can exceed the bias it removes — and because it is the
-like-for-like learned comparison to the fixed electrode mask, which is itself a single
-group-level spatial weighting. The **masked** pair is either of those with every weight
-outside the ASSR electrodes zeroed, which separates a better weighting *inside* the
-anchor area from access to signal *outside* it; both read the z-scored signal only,
-because a restricted filter's weights presume the scaling they were fitted on. Every
-baselined variant borrows its reference rows from ``prestim``, so the whole grid is
-judged against one set of numbers. See
-:data:`~src.analysis.wavelet_jica.SIGNAL_VARIANTS`.
+Both are judged against the same reference rows, built once per frequency selection.
+See :data:`~src.analysis.wavelet_jica.SIGNAL_VARIANTS`.
 
 **Three fixed reference rows**, the same three ``run_assr_snr_grid.py`` emits for the
 IVA stage and named identically (:data:`~src.analysis.assr_trials.MASK_LABELS`), in
@@ -107,8 +91,7 @@ increasing proximity to what the decomposition actually saw:
   against a reference that lost the same directions it did.
 * ``ASSR-mask (PCA, z)`` — that operator on the Z-SCORED signal, i.e. exactly what the
   fit was handed. Read beside the row above it separates the channel reduction from the
-  per-(channel, frequency) rescaling z-scoring adds; in ``zscored`` the two coincide by
-  construction, which is a free check that both paths agree.
+  per-(channel, frequency) rescaling z-scoring adds.
 
 **The subspace rows are joint**, and that is the one place this stage's reference
 differs in kind from the IVA stage's: jICA reduces the *stacked* channel axis, so what
@@ -122,7 +105,7 @@ shared by every recording — so cutting trials from it yields one number per (c
 condition) with no participant axis. A paired test over participants on that would
 report ``n = P`` for what is a single measurement. The per-participant quantity jICA
 does offer is the per-block term ``u_{b,k} . x_b^z`` of the sum that *forms* those maps,
-which is what ``zscored`` and ``zscored_prestim`` test.
+which is what ``full`` tests.
 
 Two extents are **not** free knobs, and the defaults are the working ones:
 
@@ -175,6 +158,7 @@ Tests are written to one CSV per run, with a ``reference`` column naming which r
 ``vs_reference`` / ``snr`` test was judged against (empty for ``contrast``)::
 
     results/<experiment>/jica_tests__<join>__<MusicType>__ica<n>.csv
+    results/<experiment>/jica_tests__<join>__<MusicType>__ica<n>__values.npz
 
 Examples::
 
@@ -213,7 +197,6 @@ from scripts.analysis_common import (  # noqa: E402
 from scripts.notebook_helpers import (  # noqa: E402
     load_joined_condition_wavelets,
     load_paired_condition_wavelets,
-    resolve_notebook_wavelet_cache_dir,
 )
 from src.analysis import assr_trials as at  # noqa: E402
 from src.analysis import iva_quality  # noqa: E402
@@ -222,14 +205,12 @@ from src.analysis.wavelet_jica import (  # noqa: E402
     DEFAULT_SIGNAL_VARIANTS,
     IDENTITY_TOLERANCE,
     SIGNAL_VARIANTS,
-    VARIANT_RECIPE,
-    VARIANT_REFERENCE_FROM,
+    VARIANT_FILTER,
     VARIANT_UNITS,
     JointIcaResult,
     JoinLayout,
     assemble_join,
     bootstrap_median_ci,
-    cohort_mean_filter,
     cohort_mean_pattern,
     component_polarity,
     fit_joint_ica,
@@ -248,6 +229,8 @@ from src.definitions.fields import (  # noqa: E402
     SpectrumTypeVariants,
 )
 from src.io.loading import assr_electrode_mask  # noqa: E402
+from src.io.saving import save_snr_values  # noqa: E402
+from src.visualization.assr_snr_plots import CONDITION_COLORS  # noqa: E402
 from src.visualization.iva_condition_plots import (  # noqa: E402
     plot_condition_mean_topomaps,
     plot_participant_condition_topomaps,
@@ -288,15 +271,13 @@ _TF_FREQ_MARKS = [iva_quality.ASSR_FREQ]
 #: channel subset produces.
 _MIN_REFERENCE_ELECTRODES = 5
 
-#: One colour per condition, shared by every figure.
-_CONDITION_COLORS = {
-    ConditionVariants.PLACEBO.value: "#0F6E8C",
-    ConditionVariants.PSILOCYBIN.value: "#A6357F",
-}
 
 #: How the two joins map onto their plot subdirectory and product label.
 _JOIN_CHOICES = {
-    "joined": (ConditionVariants.JOINED, JicaVariants.CHANNEL_JOINED),
+    "joined_separate": (
+        ConditionVariants.JOINED_SEPARATE,
+        JicaVariants.CHANNEL_JOINED_SEPARATE,
+    ),
     "joined_tracks": (
         ConditionVariants.JOINED_TRACKS,
         JicaVariants.CHANNEL_JOINED_TRACKS,
@@ -448,7 +429,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--float64",
         dest="float32",
         action="store_false",
-        help="Keep the cache's own dtype instead of casting to float32.",
+        help="Keep the loaded dtype instead of casting to float32.",
     )
     add_wavelet_grid_args(parser)
     parser.add_argument(
@@ -456,31 +437,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Base data directory holding the per-condition wavelet caches. The "
-            "'<experiment>/wavelets/broadband' suffix is appended automatically."
+            "Base data directory holding the per-condition wavelet stores. The "
+            "'<experiment>/wavelets' suffix is appended automatically."
         ),
     )
     parser.add_argument(
         "--reuse_wavelets",
         action="store_true",
-        help="Reuse the cached per-condition transforms when available.",
-    )
-    parser.add_argument(
-        "--subset_cache",
-        action="store_true",
-        help=(
-            "Keep a per-extent copy of each condition's trimmed wavelet tensor under "
-            "notebooks/03-wavelet-analysis/wavelet_cache/<experiment>/, shared with "
-            "every other wavelet workflow. Worth it only for a channel/time subset."
-        ),
-    )
-    parser.add_argument(
-        "--no_reuse_subset_cache",
-        action="store_true",
-        help=(
-            "With --subset_cache, recompute from the source cache and overwrite the "
-            "subset entry instead of reading it."
-        ),
+        help="Reuse the stored per-condition transforms when available.",
     )
 
     # ---- the 40 Hz read-out ------------------------------------------------
@@ -539,21 +503,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         choices=list(SIGNAL_VARIANTS),
         default=list(DEFAULT_SIGNAL_VARIANTS),
         help=(
-            "Read-out cells to run side by side, as a (spatial filter x signal) grid. "
-            "The default is the six per-trial-baselined cells — the IVA stage's grid "
-            "cell for cell — so every row is in units of its own pre-stimulus SD and "
-            "all six are comparable: {'prestim', 'zscored_prestim'} use each block's "
-            "OWN filter, {'mean_prestim', 'mean_zscored_prestim'} one cohort-mean "
-            "filter shared by everybody, and {'masked_prestim', 'mean_masked_prestim'} "
-            "either of those with every weight outside the ASSR electrodes zeroed, "
-            "which separates a better weighting INSIDE the anchor area from access to "
-            "signal outside it. The 'zscored*' and 'masked*' rows apply the filter to "
-            "exactly the signal the fit saw (so the per-block term IS the component), "
-            "the rest to RAW power (which approximates it, dropping the per-channel "
-            "1/sd weighting the fit folded in). Every baselined variant borrows its "
-            "reference rows from 'prestim', so they require it. 'zscored' (no "
-            "baseline) is kept for back-compatibility and is off by default: without a "
-            "baseline it is not in the reference's units, which is what the grid is for."
+            "Read-outs to run side by side, both on the z-scored signal the fit saw "
+            "and per-trial baselined, against the same reference rows: 'full' uses "
+            "each block's own filter, 'roi_masked' that filter with every weight "
+            "outside the ASSR electrodes zeroed, which separates a better weighting "
+            "INSIDE the anchor area from access to signal outside it."
         ),
     )
     parser.add_argument(
@@ -751,8 +705,6 @@ def _load_cohort(
     freqs: np.ndarray,
     wavelet_dir: Path,
     reuse_wavelets: bool,
-    subset_cache_dir: Path | None,
-    reuse_subset_cache: bool,
     n_pairs: int | None,
     n_channels: int | None,
     n_times: int | None,
@@ -779,11 +731,9 @@ def _load_cohort(
         n_channels=n_channels,
         n_times=n_times,
         reuse_wavelets=reuse_wavelets,
-        subset_cache_dir=subset_cache_dir,
-        reuse_subset_cache=reuse_subset_cache,
         n_jobs=n_jobs,
     )
-    if join is ConditionVariants.JOINED:
+    if join is ConditionVariants.JOINED_SEPARATE:
         pooled, analyzers = load_joined_condition_wavelets(
             music_type, exclusion_categories, freqs, **common
         )
@@ -889,7 +839,7 @@ def _write_decomposition_plots(
     * ``JOINED_TRACKS`` — the sample axis spans both tracks, so the TF maps split
       into a genuine per-condition contrast with a difference row, while the
       topography and the loading are **shared** and get a single row.
-    * ``JOINED`` — the sample axis is common to both conditions, so the TF maps get a
+    * ``JOINED_SEPARATE`` — the sample axis is common to both conditions, so the TF maps get a
       single shared row while the topographies and loadings carry the contrast.
 
     Drawing a shared quantity as a two-row comparison would produce two identical rows
@@ -1038,7 +988,7 @@ def _write_decomposition_plots(
             else "Per-recording component loading"
         ),
         ylabel="% of joint channel-space energy",
-        colors=None if tracks else _CONDITION_COLORS,
+        colors=None if tracks else CONDITION_COLORS,
         save_path=out_dir / "loading_bars_absolute.png",
     )
     plt.close(fig)
@@ -1055,7 +1005,7 @@ def _write_decomposition_plots(
             f"(even split = {100 / layout.n_blocks:.1f}%)"
         ),
         ylabel="% of this IC's energy",
-        colors=None if tracks else _CONDITION_COLORS,
+        colors=None if tracks else CONDITION_COLORS,
         save_path=out_dir / "loading_bars_within_component.png",
     )
     plt.close(fig)
@@ -1074,7 +1024,7 @@ def _write_onset_tf_grid(
     shared_row: str,
     min_trials: int,
 ) -> None:
-    """The component TF maps averaged over stimuli.
+    """The component TF maps locked to the stimuli, trial-normalised.
 
     The whole-recording map answers "what does this component do" but cannot answer
     "what does it do *to a stimulus*": the ASSR is a train of short stimuli, and a
@@ -1082,14 +1032,11 @@ def _write_onset_tf_grid(
     at once. Each condition is epoched with **its own** onsets on its own segment,
     because a time join leaves the tracks on their own time bases.
 
-    Each frequency is then referenced to its own pre-onset mean
-    (:func:`~src.analysis.iva_quality.subtract_epoch_baseline`), exactly as the stage-06
-    decomposition does. The z-scoring puts the pre-onset interval near 0 over the
-    **whole** recording, but not within any one epoch — the local level still drifts —
-    so this is what makes the map a change rather than a level. Only the mean is
-    removed; see that function for why no divisor is applied. Each condition is
-    referenced to its own baseline before the difference row is taken, so the difference
-    is between two changes rather than between two levels.
+    Every trial of every frequency is referenced to its own pre-onset window and put in
+    units of that recording's pre-onset SD, pooled over the condition's trials; the
+    median over trials is kept (:func:`~src.analysis.assr_trials.baseline_tf_map`),
+    exactly as the stage-06 decompositions draw it. A map is then an SNR whatever the
+    component's scale, and the difference row is between two conditions' SNRs.
     """
     conditions = list(layout.conditions)
     geometries: dict[str, tuple] = {}
@@ -1126,12 +1073,11 @@ def _write_onset_tf_grid(
                 f"{min_trials}. Stimulus-averaged grid skipped."
             )
             return
-        averaged, n_used = iva_quality.epoch_average(track, onsets, pre, post)
         # Per FREQUENCY, so the delta row and the gamma row each get their own baseline.
-        rows[condition] = iva_quality.subtract_epoch_baseline(averaged, baseline_mask)
+        rows[condition] = at.baseline_tf_map(track, onsets, pre, post, baseline_mask)
         _logger.info(
-            f"[{cohort.label}] {condition}: averaged {n_used} epoch(s), each frequency "
-            "referenced to its own pre-onset mean"
+            f"[{cohort.label}] {condition}: {fitting} trial(s), each in its pre-onset "
+            "SD, median over trials"
         )
         if by_condition is None:
             # One shared map: both conditions read the same onsets, so one row.
@@ -1153,7 +1099,7 @@ def _write_onset_tf_grid(
         freqs,
         epoch_times,
         label=cohort.label,
-        title="Onset-averaged component TF maps",
+        title="Onset-locked component TF maps, trial-normalised (baseline SD)",
         freq_marks=_TF_FREQ_MARKS,
         epoch_marks=epoch_marks,
         sign_note=_SIGN_NOTE,
@@ -1176,8 +1122,12 @@ def _run_analysis(
     args: argparse.Namespace,
     product: str,
     out_dir: Path,
+    values_path: Path | None = None,
 ) -> list[dict]:
     """Project, cut trials, test, and draw the read-out. Returns the test rows.
+
+    *values_path*, when given, receives the per-participant values the tests compare
+    (:func:`src.io.saving.save_snr_values`, the window keyed as the CSV's ``window``).
 
     Every step from the frequency selection onwards is
     :mod:`src.analysis.assr_trials`, unchanged: it is decomposition-agnostic, and
@@ -1228,8 +1178,7 @@ def _run_analysis(
     ] + list(at.MASK_LABELS)
     ic_labels = labels[: result.n_components]
     reference_columns = {label: labels.index(label) for label in at.MASK_LABELS}
-    mask_columns = list(reference_columns.values())
-    # The equal-weight row replaces this column in every baselined variant; it is also
+    # The equal-weight row replaces this column in both variants; it is also
     # the reference the figures lead with, and the only one the IVA stage and this one
     # compute identically (the PCA rows read each stage's own reduction).
     full_index = reference_columns[at.FULL_MASK_LABEL]
@@ -1296,17 +1245,15 @@ def _run_analysis(
         for name, bins in selections.items()
     }
 
-    # ---- the cohort-mean filter, and the one sign per component ----------
-    # Both come off the SAME object: the cohort forward model, averaged over every
-    # block with both conditions pooled. Pooling is what keeps the operator symmetric
-    # in the conditions, so neither the `mean_*` rows nor the sign can manufacture a
-    # condition difference.
+    # ---- the one sign per component ------------------------------------
+    # From the cohort forward model, averaged over every block with both conditions
+    # pooled. Pooling is what keeps it symmetric in the conditions, so the sign cannot
+    # manufacture a condition difference.
     cohort_topo = cohort_mean_pattern(
         result.patterns,
         normalize=not args.mean_filter_raw_patterns,
         align_to=mask if args.mean_filter_align else None,
     )
-    mean_filter = cohort_mean_filter(cohort_topo.pattern)
     flip_k, strength_k = component_polarity(cohort_topo.pattern, mask)
 
     # The per-block correlations are NOT applied — that is the whole point — but they
@@ -1444,59 +1391,50 @@ def _run_analysis(
             f"(min {surviving.min() * 100:.2f}%, max {surviving.max() * 100:.2f}%)"
         )
 
-        for variant in args.signal_variants:
-            cell_value: dict[str, np.ndarray] = {}
-            cell_course: dict[str, np.ndarray] = {}
-            recipe = VARIANT_RECIPE[variant]
-            for condition in conditions:
-                # Slicing the frequency axis before z-scoring is exact: zscore_by_time
-                # standardises each frequency independently. Averaging over it is not,
-                # so the band mean comes after.
-                sliced = np.ascontiguousarray(
-                    cohort.raw_by_condition[condition][:, :, band_bins, :]
-                )
-                if recipe["zscore"]:
-                    # Apply the filter to exactly the signal the fit saw, so the
-                    # per-block terms are the component itself rather than an
-                    # approximation of it.
-                    sliced = zscore_by_time(sliced)
-                band = sliced[:, :, bins, :].mean(axis=2)  # (P, C, T)
-
-                # The filter axis of the grid. "own" gives each recording its own
-                # unmixing row — C free parameters per recording; "mean" gives everybody
-                # the one cohort operator, which is the same KIND of thing the fixed
-                # electrode mask is (a single group-level spatial weighting) and so is
-                # the like-for-like learned comparison to it. The "masked" pair is
-                # either of those with every weight outside the ASSR electrodes zeroed,
-                # which separates a better weighting INSIDE the anchor area from access
-                # to signal outside it.
-                filter_kind = str(recipe["filter"])
-                if filter_kind.startswith("mean"):
-                    learned = np.broadcast_to(
-                        mean_filter, (n_participants,) + mean_filter.shape
-                    )
-                else:
-                    learned = result.recording_filters(layout, condition)
-                if filter_kind.endswith("masked"):
+        cell_value = {v: {} for v in args.signal_variants}
+        cell_course = {v: {} for v in args.signal_variants}
+        for condition in conditions:
+            # Slicing the frequency axis before z-scoring is exact: zscore_by_time
+            # standardises each frequency independently. Averaging over it is not,
+            # so the band mean comes after.
+            sliced = np.ascontiguousarray(
+                cohort.raw_by_condition[condition][:, :, band_bins, :]
+            )
+            raw_band = sliced[:, :, bins, :].mean(axis=2)  # (P, C, T)
+            # Apply the filters to exactly the signal the fit saw, so the per-block
+            # terms are the component itself rather than an approximation of it.
+            z_band = zscore_by_time(sliced)[:, :, bins, :].mean(axis=2)
+            # The reference rows, identical in both variants: the electrode average on
+            # RAW power (swapped for the equal-weight row after the baseline), then the
+            # subspace rows on raw and on z-scored power. Those two are not per-block
+            # channel filters — the joint reduction mixes the blocks — so they come
+            # from `pca_reference` rather than this projection.
+            reference = np.concatenate(
+                [
+                    np.stack(
+                        [
+                            at.project_channels(reference_filter[None, :], raw_band[i])
+                            for i in range(n_participants)
+                        ]
+                    ),
+                    pca_reference[False][condition][:, np.newaxis, :],
+                    pca_reference[True][condition][:, np.newaxis, :],
+                ],
+                axis=1,
+            )  # (P, 3, T)
+            for variant in args.signal_variants:
+                learned = result.recording_filters(layout, condition)
+                if VARIANT_FILTER[variant] == "masked":
                     learned = at.restrict_filters_to_mask(learned, mask)
-                stacked = at.stack_filters(learned, reference_filter)
-                projected = np.stack(
-                    [
-                        at.project_channels(stacked[i], band[i])
-                        for i in range(n_participants)
-                    ]
-                )  # (P, K + 1, T)
-                # The two subspace rows are not per-block channel filters — the joint
-                # reduction mixes the blocks — so they are computed outside this
-                # projection and appended here. In a variant with no per-trial baseline
-                # the "(PCA)" row reads the z-scored signal too, which makes it coincide
-                # with "(PCA, z)" by construction: a free check that the two agree.
-                subspace_source = pca_reference[bool(recipe["zscore"])]
                 projected = np.concatenate(
                     [
-                        projected,
-                        subspace_source[condition][:, np.newaxis, :],
-                        pca_reference[True][condition][:, np.newaxis, :],
+                        np.stack(
+                            [
+                                at.project_channels(learned[i], z_band[i])
+                                for i in range(n_participants)
+                            ]
+                        ),
+                        reference,
                     ],
                     axis=1,
                 )  # (P, K + 3, T)
@@ -1509,24 +1447,16 @@ def _run_analysis(
                         f"[{cohort.label}] {condition}: {kept.size} trial(s) fit, "
                         f"need {args.min_trials}."
                     )
-                if recipe["baseline"]:
-                    # Units of each trial's own pre-stimulus SD — an SNR, and the unit
-                    # the fixed reference is already in. The mean is per trial (drift is
-                    # local), the SD pooled across trials; see `at.baseline_normalise`.
-                    signal, _rel, _positive = at.baseline_normalise(
-                        trials, baseline_mask
-                    )
-                    # Swap in the equal-weight reference row. Only the baseline variants
-                    # get it: `zscored` has no per-trial baseline to build it on, and
-                    # there its reference is the mask on exactly the signal the fit saw.
-                    # Safe in place: `baseline_normalise` returns a fresh array, never a
-                    # view of `trials`. The two subspace rows keep the plain per-trial
-                    # baseline: they are projections, not electrode averages, so there is
-                    # no per-electrode normalisation for them to skip.
-                    signal[:, full_index] = roi_snr[condition]
-                else:
-                    # Already dimensionless: z-scored along time before projection.
-                    signal = trials
+                # Units of each trial's own pre-stimulus SD — an SNR, and the unit the
+                # fixed reference is already in. The mean is per trial (drift is
+                # local), the SD pooled across trials; see `at.baseline_normalise`.
+                signal, _rel, _positive = at.baseline_normalise(trials, baseline_mask)
+                # Swap in the equal-weight reference row. Safe in place:
+                # `baseline_normalise` returns a fresh array, never a view of
+                # `trials`. The two subspace rows keep the plain per-trial baseline:
+                # they are projections, not electrode averages, so there is no
+                # per-electrode normalisation for them to skip.
+                signal[:, full_index] = roi_snr[condition]
 
                 reduced = signal[..., window_mask].mean(axis=-1)
                 if args.response_measure == "stimulus_minus_rest":
@@ -1534,30 +1464,25 @@ def _run_analysis(
                 # One sign per SOURCE, broadcast over participants: identical for every
                 # recording and both conditions, so it cannot touch the paired contrast.
                 flip = flip_by_condition[condition]
-                cell_value[condition] = np.nanmedian(reduced, axis=2) * flip
-                cell_course[condition] = np.nanmedian(signal, axis=2) * flip[:, None]
-            value_by_cell[(selection, variant)] = cell_value
-            course_by_cell[(selection, variant)] = cell_course
+                cell_value[variant][condition] = np.nanmedian(reduced, axis=2) * flip
+                cell_course[variant][condition] = (
+                    np.nanmedian(signal, axis=2) * flip[:, None]
+                )
+        for variant in args.signal_variants:
+            value_by_cell[(selection, variant)] = cell_value[variant]
+            course_by_cell[(selection, variant)] = cell_course[variant]
 
-        # The reference rows are the quantity a component is judged against, so a
-        # variant that borrows them is compared against exactly the same numbers as the
-        # variant it borrows from — which is what makes the comparison isolate how the
-        # COMPONENT was derived, and nothing else. ALL THREE move together: a grid whose
-        # cells were judged against three references two of which had shifted would not
-        # be one comparison.
-        for variant, source_variant in VARIANT_REFERENCE_FROM.items():
-            if variant not in args.signal_variants:
-                continue
-            if (selection, source_variant) not in value_by_cell:
-                # Only reachable for a raw-signal variant run without `prestim`, which
-                # `main` allows because its own rows come out identical anyway. A
-                # z-scored one is refused there rather than silently left unborrowed.
-                continue
-            for condition in conditions:
-                for store in (value_by_cell, course_by_cell):
-                    store[(selection, variant)][condition][:, mask_columns] = store[
-                        (selection, source_variant)
-                    ][condition][:, mask_columns]
+    if values_path is not None:
+        values_path.parent.mkdir(parents=True, exist_ok=True)
+        save_snr_values(
+            values_path,
+            {
+                (variant, selection, window_desc): value
+                for (selection, variant), value in value_by_cell.items()
+            },
+            participants,
+            labels,
+        )
 
     floor = at.p_floor(n_participants)
     _logger.info(
@@ -1687,7 +1612,7 @@ def _run_analysis(
             selection=selection,
             reference_label=at.FULL_MASK_LABEL,
             mask_labels=at.MASK_LABELS,
-            condition_colors=_CONDITION_COLORS,
+            condition_colors=CONDITION_COLORS,
             spread_mode=args.course_spread,
             test_interval=(
                 None
@@ -1731,7 +1656,7 @@ def _run_analysis(
             units_by_variant=VARIANT_UNITS,
             reference_label=reference,
             mask_labels=at.MASK_LABELS,
-            condition_colors=_CONDITION_COLORS,
+            condition_colors=CONDITION_COLORS,
             alternative=args.snr_alternative,
             alpha=args.alpha,
             n_bootstrap=args.n_bootstrap,
@@ -1798,7 +1723,6 @@ def run_jica(
     exclusion_categories: list[ExclusionCategories],
     freqs: np.ndarray,
     wavelet_dir: Path,
-    subset_cache_dir: Path | None,
     save_root: Path,
     results_root: Path,
 ) -> list[dict]:
@@ -1809,11 +1733,9 @@ def run_jica(
     :param experiment_name: Experiment being analysed.
     :param conditions: Conditions to join, in block/segment order.
     :param exclusion_categories: Exclusion categories applied to both conditions.
-    :param freqs: Morlet frequency grid the caches were written with.
-    :param wavelet_dir: Per-condition wavelet cache directory, band subdirectory
-        included (``data/processed/<experiment>/wavelets/broadband``). A path without
-        it misses the stage-03 caches and silently recomputes them.
-    :param subset_cache_dir: Notebook-level subset cache, or ``None`` to disable.
+    :param freqs: Morlet frequency grid the wavelets were stored with.
+    :param wavelet_dir: The experiment's wavelet store root
+        (``data/processed/<experiment>/wavelets``).
     :param save_root: Base ``plots/`` directory.
     :param results_root: Directory the test CSV goes in.
     :return: One record per test, empty when the read-out was skipped.
@@ -1829,8 +1751,6 @@ def run_jica(
         freqs=freqs,
         wavelet_dir=wavelet_dir,
         reuse_wavelets=args.reuse_wavelets,
-        subset_cache_dir=subset_cache_dir,
-        reuse_subset_cache=not args.no_reuse_subset_cache,
         n_pairs=args.n_pairs,
         n_channels=args.n_channels,
         n_times=args.n_times,
@@ -1885,7 +1805,9 @@ def run_jica(
     # label carries the wavelet representation suffix and would end up in a path.
     product = f"{join.value}_{music_type.value}"
     spectrum = SpectrumTypeVariants.BROADBAND.value
-    product_dir = save_root / _STAGE_DIR / product / spectrum
+    product_dir = ProjectPaths.analysis_plots_dir(
+        _STAGE_DIR, product, spectrum=spectrum, root=save_root
+    )
     if not args.skip_decomposition_plots:
         _write_decomposition_plots(
             result,
@@ -1901,6 +1823,9 @@ def run_jica(
 
     if args.skip_analysis:
         return []
+    csv_path = results_root / (
+        f"jica_tests__{args.join}__{music_type.value}__ica{args.n_ica}.csv"
+    )
     rows = _run_analysis(
         result,
         layout,
@@ -1911,12 +1836,10 @@ def run_jica(
         out_dir=product_dir
         / JicaVariants.COMPONENT_ANALYSIS.value
         / f"ica_{args.n_ica}",
+        values_path=csv_path.with_name(f"{csv_path.stem}__values.npz"),
     )
     if rows:
         results_root.mkdir(parents=True, exist_ok=True)
-        csv_path = results_root / (
-            f"jica_tests__{args.join}__{music_type.value}__ica{args.n_ica}.csv"
-        )
         frame = pd.DataFrame(rows)
         frame.to_csv(csv_path, index=False)
         _logger.info(f"saved {csv_path} ({len(frame)} test rows)")
@@ -1930,18 +1853,14 @@ def run_jica(
 # ---------------------------------------------------------------------------
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Parse arguments and run the selected join for every music type.
+def run(args: argparse.Namespace) -> None:
+    """Run the analysis for an already-parsed argument namespace.
 
-    :param argv: Command-line arguments; ``None`` reads ``sys.argv``.
+    Split out of :func:`main` so a notebook can drive the same code path the CLI and the
+    PBS job take, without going through ``sys.argv``.
+
+    :param args: Parsed arguments, as :func:`_build_arg_parser` produces.
     """
-    args = _build_arg_parser().parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-
     experiment_name = ExperimentNames(args.experiment)
     if args.music_type is not None:
         music_types = [MusicTypeVariants(mt) for mt in args.music_type]
@@ -1950,24 +1869,6 @@ def main(argv: list[str] | None = None) -> None:
         music_types = [MusicTypeVariants.ASSR]
     else:
         music_types = [MusicTypeVariants.CLASSICAL, MusicTypeVariants.PSYTRANCE]
-
-    # Only a variant that reads the Z-SCORED signal is REFUSED without its source: its
-    # own reference rows would be the mask on z-scored data, a different quantity that
-    # nothing puts back in the others' units. A raw-signal variant borrows too — the
-    # invariant is stated once, in VARIANT_REFERENCE_FROM — but it recomputes the
-    # identical numbers, so running it alone is legitimate and is allowed.
-    for variant, source_variant in VARIANT_REFERENCE_FROM.items():
-        if (
-            variant in args.signal_variants
-            and VARIANT_RECIPE[variant]["zscore"]
-            and source_variant not in args.signal_variants
-        ):
-            raise ValueError(
-                f"--signal_variants {variant!r} takes its fixed-reference row from "
-                f"{source_variant!r}, so {source_variant!r} has to be requested too. "
-                "Holding the reference fixed is what makes the comparison isolate how "
-                "the component was derived."
-            )
 
     conditions = [ConditionVariants(c) for c in args.conditions]
     if len(set(conditions)) != 2:
@@ -1986,22 +1887,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.results_dir is not None
         else ProjectPaths.PROJECT_ROOT / "results" / experiment_name.value
     )
-    # The BAND SUBDIRECTORY is part of the path, not an optional decoration: the
-    # per-condition caches stage-03 writes live in `<experiment>/wavelets/broadband/`,
-    # and a path one level above them is simply a cache MISS — on which the loader
-    # recomputes the whole transform (tens of GB and ~40 min per condition) from the
-    # SPLICED time-domain signal, which carries edge artefacts at every splice point.
-    # Every other wavelet script and every stage-06/07 notebook appends it the same way.
-    wavelet_dir = (
-        resolve_wavelet_dir(args.wavelet_data_dir, experiment_name)
-        / SpectrumTypeVariants.BROADBAND.value
-    )
-    subset_cache_dir = (
-        resolve_notebook_wavelet_cache_dir(experiment_name)
-        / SpectrumTypeVariants.BROADBAND.value
-        if args.subset_cache
-        else None
-    )
+    wavelet_dir = resolve_wavelet_dir(args.wavelet_data_dir, experiment_name)
     freqs = np.linspace(
         args.wavelet_freq_min, args.wavelet_freq_max, args.wavelet_n_freqs
     )
@@ -2012,8 +1898,7 @@ def main(argv: list[str] | None = None) -> None:
         f"music_types={[mt.value for mt in music_types]}, n_ica={args.n_ica}, "
         f"ica={args.ica_algorithm}/{args.ica_fun}"
     )
-    _logger.info(f"Wavelet source cache : {wavelet_dir}")
-    _logger.info(f"Wavelet subset cache : {subset_cache_dir or 'disabled'}")
+    _logger.info(f"Wavelet store : {wavelet_dir}")
     if args.n_channels is not None and not args.skip_analysis:
         _logger.warning(
             f"--n_channels {args.n_channels} with the read-out enabled: the "
@@ -2031,10 +1916,24 @@ def main(argv: list[str] | None = None) -> None:
             exclusion_categories=exclusion_categories,
             freqs=freqs,
             wavelet_dir=wavelet_dir,
-            subset_cache_dir=subset_cache_dir,
             save_root=save_root,
             results_root=results_root,
         )
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Parse arguments and run the selected join for every music type.
+
+    :param argv: Command-line arguments; ``None`` reads ``sys.argv``.
+    """
+    args = _build_arg_parser().parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    run(args)
 
 
 if __name__ == "__main__":

@@ -75,7 +75,7 @@ class ConditionVariants(Enum):
     """
     All variants of experimental conditions, values are ids from filenames.
 
-    :attr:`JOINED` and :attr:`JOINED_TRACKS` are *virtual* conditions: no recording
+    :attr:`JOINED_SEPARATE` and :attr:`JOINED_TRACKS` are *virtual* conditions: no recording
     ever carries either. Both select both real conditions at once, restricted to
     participants that contribute a recording to both (see
     :meth:`~src.filtering.dataset_filter.DatasetFilter.filter_dataset_by_all_categories`),
@@ -88,8 +88,8 @@ class ConditionVariants(Enum):
     subset — is pure filtering on top of that. The two differ only in *which axis* the
     conditions are pooled along:
 
-    * :attr:`JOINED` pools on the **subject** axis: every recording is one subject, so
-      a participant appears twice. Products are named ``Joined_<MusicType>``; recover a
+    * :attr:`JOINED_SEPARATE` pools on the **subject** axis: every recording is one subject, so
+      a participant appears twice. Products are named ``JoinedSeparate_<MusicType>``; recover a
       condition with a subject-axis mask
       (:func:`~scripts.analysis_common.condition_index_mask`).
     * :attr:`JOINED_TRACKS` pools on the **time** axis: each participant is one subject
@@ -100,7 +100,7 @@ class ConditionVariants(Enum):
 
     PLACEBO = "Placebo"
     PSILOCYBIN = "Psilocybin"
-    JOINED = "Joined"
+    JOINED_SEPARATE = "JoinedSeparate"
     JOINED_TRACKS = "JoinedTracks"
 
 
@@ -110,7 +110,7 @@ REAL_CONDITIONS = (ConditionVariants.PLACEBO, ConditionVariants.PSILOCYBIN)
 
 # Conditions that select both real conditions and restrict to complete participant
 # pairs. They differ only in the axis the two conditions are pooled along.
-JOINED_CONDITIONS = (ConditionVariants.JOINED, ConditionVariants.JOINED_TRACKS)
+JOINED_CONDITIONS = (ConditionVariants.JOINED_SEPARATE, ConditionVariants.JOINED_TRACKS)
 
 
 class MusicTypeVariants(Enum):
@@ -245,20 +245,89 @@ class IvaVariants(Enum):
     * :attr:`TIME` — mixing = time, samples = channel x frequency. The transposed
       companion of :attr:`FREQUENCY_CHANNEL`: a temporal pattern ``(T,)`` plus a
       spectro-spatial score map ``(F, C)``.
-    * :attr:`CHANNEL_JOINED` — :attr:`CHANNEL` run on the subject-axis join
-      (:attr:`ConditionVariants.JOINED`): every recording is one dataset, so a
+    * :attr:`CHANNEL_JOINED_SEPARATE` — :attr:`CHANNEL` run on the subject-axis join
+      (:attr:`ConditionVariants.JOINED_SEPARATE`): every recording is one dataset, so a
       participant occupies one row per condition.
     * :attr:`CHANNEL_JOINED_TRACKS` — :attr:`CHANNEL` run on the time-axis join
       (:attr:`ConditionVariants.JOINED_TRACKS`): one dataset per participant, whose
       time axis carries both condition tracks end to end, so the row is shared by
       the conditions and the split is a slice of the time axis.
+    * :attr:`CORRCA_CHANNEL_JOINED_SEPARATE` / :attr:`CORRCA_CHANNEL_JOINED_TRACKS` —
+      the same two joins decomposed by Correlated Component Analysis
+      (:mod:`src.analysis.corrca`) instead of IVA: one channel filter shared by every
+      recording, components ranked by inter-subject correlation. The products have
+      the :attr:`CHANNEL` shapes, so they share the store and the figures.
+    * :attr:`CORRCA_CHANNEL_JOINED_SEPARATE_ROI` / :attr:`CORRCA_CHANNEL_JOINED_TRACKS_ROI`
+      — the same two CorrCA joins fitted on the binary ASSR ROI only (the electrodes of
+      ``config/assr_electrodes/``), cut BEFORE the z-scoring, so their channel axis is
+      that subset rather than the montage.
+    * ``*_NON_ROI`` — the same fits on every electrode BUT the ROI, cut likewise before
+      the z-scoring: what the rest of the head carries on its own.
+    * :attr:`CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS` (+ ``_ROI``, ``_NON_ROI``) — CorrCA
+      fitted on one real condition alone, one participant per subject: the time-axis
+      join reduced to a single track. Stored under that condition, one per condition.
+    * ``*_LOG`` (+ ``_LOG_ROI``, ``_LOG_NON_ROI``) — every CorrCA fit above with the
+      power ``log10``-transformed BEFORE the z-scoring.
+    * :attr:`CORRCA_CHANNEL_PLACEBO_FIT` (+ ``_ROI``, ``_NON_ROI``, ``_LOG``,
+      ``_LOG_ROI``, ``_LOG_NON_ROI``) — the subject-axis join with the CorrCA filters
+      fitted on the Placebo recordings alone, then applied to every recording of both
+      conditions. Stored under :attr:`ConditionVariants.JOINED_SEPARATE`, like the
+      join whose rows it carries.
+    * :attr:`CORRCA_CHANNEL_PSILOCYBIN_FIT` (+ the same five) — the same with the
+      filters fitted on the Psilocybin recordings alone.
     """
 
     CHANNEL = "iva_channel"
     FREQUENCY_CHANNEL = "iva_frequency_channel"
     TIME = "iva_time"
-    CHANNEL_JOINED = "iva_channel_joined"
+    CHANNEL_JOINED_SEPARATE = "iva_channel_joined_separate"
     CHANNEL_JOINED_TRACKS = "iva_channel_joined_tracks"
+    CORRCA_CHANNEL_JOINED_SEPARATE = "corrca_channel_joined_separate"
+    CORRCA_CHANNEL_JOINED_TRACKS = "corrca_channel_joined_tracks"
+    CORRCA_CHANNEL_JOINED_SEPARATE_ROI = "corrca_channel_joined_separate_roi"
+    CORRCA_CHANNEL_JOINED_TRACKS_ROI = "corrca_channel_joined_tracks_roi"
+    CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS = "corrca_channel_individual_conditions"
+    CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_ROI = (
+        "corrca_channel_individual_conditions_roi"
+    )
+    CORRCA_CHANNEL_JOINED_SEPARATE_NON_ROI = "corrca_channel_joined_separate_non_roi"
+    CORRCA_CHANNEL_JOINED_TRACKS_NON_ROI = "corrca_channel_joined_tracks_non_roi"
+    CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_NON_ROI = (
+        "corrca_channel_individual_conditions_non_roi"
+    )
+    CORRCA_CHANNEL_JOINED_SEPARATE_LOG = "corrca_channel_joined_separate_log"
+    CORRCA_CHANNEL_JOINED_SEPARATE_LOG_ROI = "corrca_channel_joined_separate_log_roi"
+    CORRCA_CHANNEL_JOINED_SEPARATE_LOG_NON_ROI = (
+        "corrca_channel_joined_separate_log_non_roi"
+    )
+    CORRCA_CHANNEL_JOINED_TRACKS_LOG = "corrca_channel_joined_tracks_log"
+    CORRCA_CHANNEL_JOINED_TRACKS_LOG_ROI = "corrca_channel_joined_tracks_log_roi"
+    CORRCA_CHANNEL_JOINED_TRACKS_LOG_NON_ROI = (
+        "corrca_channel_joined_tracks_log_non_roi"
+    )
+    CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG = (
+        "corrca_channel_individual_conditions_log"
+    )
+    CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG_ROI = (
+        "corrca_channel_individual_conditions_log_roi"
+    )
+    CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG_NON_ROI = (
+        "corrca_channel_individual_conditions_log_non_roi"
+    )
+    CORRCA_CHANNEL_PLACEBO_FIT = "corrca_channel_placebo_fit"
+    CORRCA_CHANNEL_PLACEBO_FIT_ROI = "corrca_channel_placebo_fit_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_NON_ROI = "corrca_channel_placebo_fit_non_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_LOG = "corrca_channel_placebo_fit_log"
+    CORRCA_CHANNEL_PLACEBO_FIT_LOG_ROI = "corrca_channel_placebo_fit_log_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_LOG_NON_ROI = "corrca_channel_placebo_fit_log_non_roi"
+    CORRCA_CHANNEL_PSILOCYBIN_FIT = "corrca_channel_psilocybin_fit"
+    CORRCA_CHANNEL_PSILOCYBIN_FIT_ROI = "corrca_channel_psilocybin_fit_roi"
+    CORRCA_CHANNEL_PSILOCYBIN_FIT_NON_ROI = "corrca_channel_psilocybin_fit_non_roi"
+    CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG = "corrca_channel_psilocybin_fit_log"
+    CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG_ROI = "corrca_channel_psilocybin_fit_log_roi"
+    CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG_NON_ROI = (
+        "corrca_channel_psilocybin_fit_log_non_roi"
+    )
 
 
 class JicaVariants(Enum):
@@ -275,8 +344,8 @@ class JicaVariants(Enum):
     ``(F, T)`` plus a mixing column that splits into a per-recording topography
     ``(C,)`` and, in the size of that block, a per-recording loading.
 
-    * :attr:`CHANNEL_JOINED` — the recording-axis join
-      (:attr:`ConditionVariants.JOINED`): one channel block per recording, so each
+    * :attr:`CHANNEL_JOINED_SEPARATE` — the recording-axis join
+      (:attr:`ConditionVariants.JOINED_SEPARATE`): one channel block per recording, so each
       condition gets its own topography and loading and the condition contrast
       lives there. The TF maps are shared by construction.
     * :attr:`CHANNEL_JOINED_TRACKS` — the time-axis join
@@ -289,7 +358,7 @@ class JicaVariants(Enum):
       stimulus-locked trials, and tested against the fixed ASSR-electrode reference.
     """
 
-    CHANNEL_JOINED = "ica_channel_joined"
+    CHANNEL_JOINED_SEPARATE = "ica_channel_joined_separate"
     CHANNEL_JOINED_TRACKS = "ica_channel_joined_tracks"
     COMPONENT_ANALYSIS = "ica_component_analysis"
 

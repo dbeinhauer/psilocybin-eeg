@@ -143,8 +143,8 @@ class TestPaths:
     def test_default_paths_live_under_the_project_processed_data_dir(self):
         path = iva_results_path(
             ExperimentNames.PSILO_MUSIC,
-            ConditionVariants.JOINED,
-            IvaVariants.CHANNEL_JOINED,
+            ConditionVariants.JOINED_SEPARATE,
+            IvaVariants.CHANNEL_JOINED_SEPARATE,
             MusicTypeVariants.CLASSICAL,
             None,
             20,
@@ -172,6 +172,16 @@ class TestPaths:
 
 
 class TestRoundTrip:
+    def test_leading_components_are_the_full_arrays_cut(self, tmp_path):
+        path = _save(tmp_path)
+        full = load_iva_components(path)
+        cut = load_iva_components(path, components=2)
+        for name, values in full.arrays.items():
+            np.testing.assert_array_equal(cut.arrays[name], values[:, :2])
+        assert cut.n_components == N_PCA  # the run's, not the read's
+        wide = load_iva_components(path, components=N_PCA + 4)
+        np.testing.assert_array_equal(wide.tf_maps, full.tf_maps)
+
     def test_every_array_and_axis_comes_back(self, tmp_path):
         arrays = _arrays()
         path = _save(tmp_path, arrays=arrays)
@@ -276,8 +286,8 @@ class TestParticipantMapping:
         loaded = load_iva_components(
             _save(
                 tmp_path,
-                condition=ConditionVariants.JOINED,
-                variant=IvaVariants.CHANNEL_JOINED,
+                condition=ConditionVariants.JOINED_SEPARATE,
+                variant=IvaVariants.CHANNEL_JOINED_SEPARATE,
                 participants=["031", "032", "031", "032"],
                 subject_conditions=[
                     "Placebo",
@@ -295,7 +305,7 @@ class TestParticipantMapping:
         loaded = load_iva_components(
             _save(
                 tmp_path,
-                condition=ConditionVariants.JOINED,
+                condition=ConditionVariants.JOINED_SEPARATE,
                 participants=["031", "032", "031", "032"],
                 subject_conditions=["Placebo", "Placebo", "Psilocybin", "Psilocybin"],
             )
@@ -327,7 +337,7 @@ class TestParticipantMapping:
         loaded = load_iva_components(
             _save(
                 tmp_path,
-                condition=ConditionVariants.JOINED,
+                condition=ConditionVariants.JOINED_SEPARATE,
                 participants=["031", "032", "031", "032"],
                 subject_conditions=["Placebo", "Placebo", "Psilocybin", "Psilocybin"],
             )
@@ -455,8 +465,8 @@ class TestTimeAxisJoin:
 
     def test_an_unknown_segment_raises(self, tmp_path):
         loaded = self._tracks(tmp_path)
-        with pytest.raises(KeyError, match="Joined"):
-            loaded.segment_slice(ConditionVariants.JOINED)
+        with pytest.raises(KeyError, match="JoinedSeparate"):
+            loaded.segment_slice(ConditionVariants.JOINED_SEPARATE)
 
     def test_a_single_condition_run_has_no_segments(self, tmp_path):
         loaded = load_iva_components(_save(tmp_path))

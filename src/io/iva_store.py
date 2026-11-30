@@ -29,7 +29,7 @@ produced it. A file therefore carries a participant label *and* a condition per
 row, and :class:`IvaComponentResults` resolves rows by those labels
 (:meth:`~IvaComponentResults.row`, :meth:`~IvaComponentResults.rows`) rather than
 asking the caller to remember the order. This matters most for
-:attr:`~src.definitions.fields.ConditionVariants.JOINED`, where one participant
+:attr:`~src.definitions.fields.ConditionVariants.JOINED_SEPARATE`, where one participant
 owns **two** rows and a bare label is ambiguous — the accessors say so instead of
 silently returning the first match.
 
@@ -48,8 +48,12 @@ error when the variant never produced it.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import logging
+import os
 import re
+import time
+import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +77,10 @@ _logger = logging.getLogger(__name__)
 
 #: Bumped whenever the on-disk key set changes in a way a reader must notice.
 FORMAT_VERSION = 1
+
+#: A store the shared storage has only just been handed can refuse reads with EBUSY
+#: for a while (seen minutes after the fit job wrote it): retries and wait between.
+_BUSY_RETRIES, _BUSY_WAIT_S = 10, 60.0
 
 #: Filename suffix of every store entry.
 STORE_SUFFIX = ".npz"
@@ -211,7 +219,7 @@ class IvaComponentResults:
         mapping — a row means nothing without it.
     :param subject_conditions: Condition of each recording, in row order. Constant
         for a single-condition run; alternating for
-        :attr:`~src.definitions.fields.ConditionVariants.JOINED`, where a
+        :attr:`~src.definitions.fields.ConditionVariants.JOINED_SEPARATE`, where a
         participant owns one row per condition.
     :param arrays: Canonical array name → ``(S, K, ...)`` array. Which names are
         present depends on :attr:`variant`; read them through :meth:`array`.
@@ -826,7 +834,13 @@ def save_iva_components(
         processed_data_dir=processed_data_dir,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, **payload)
+    # Written aside, then renamed into place: a reader in another process (a parallel
+    # fit, a full disk) never sees a half-written store. Not '*.npz', so
+    # list_iva_results never lists it.
+    partial = path.with_name(f"{path.name}.partial")
+    with open(partial, "wb") as handle:
+        np.savez_compressed(handle, **payload)
+    os.replace(partial, path)
     log.info(
         f"[{condition.value}_{music_type.value}] stored {variant.value} components "
         f"({', '.join(sorted(resolved))}) for {len(labels)} recording(s) as "
@@ -840,6 +854,60 @@ def save_iva_components(
 # ---------------------------------------------------------------------------
 
 
+def _wait_until_readable(path: Path) -> None:
+    """Wait out EBUSY on a file just written to the shared storage."""
+    for attempt in range(_BUSY_RETRIES):
+        try:
+            with open(path, "rb") as handle:
+                handle.read(1)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EBUSY or attempt == _BUSY_RETRIES - 1:
+                raise
+            _logger.warning(f"{path} is busy (EBUSY); retrying in {_BUSY_WAIT_S:.0f}s.")
+            time.sleep(_BUSY_WAIT_S)
+
+
+def _read_exactly(handle, n_bytes: int) -> bytes:
+    chunks, remaining = [], n_bytes
+    while remaining:
+        chunk = handle.read(remaining)
+        if not chunk:
+            raise ValueError(f"Stored array ended {remaining} byte(s) early.")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_leading_components(path: Path, key: str, n_components: int) -> np.ndarray:
+    """``(S, n, ...)`` the leading *n_components* of one stored ``(S, K, ...)`` array.
+
+    Read one recording at a time from the compressed archive member, so only the
+    kept components are ever held whole: a 30-component broadband store's TF maps
+    are several gigabytes, its first three a tenth of that.
+    """
+    with zipfile.ZipFile(path) as archive, archive.open(f"{key}.npy") as handle:
+        version = np.lib.format.read_magic(handle)
+        read_header = (
+            np.lib.format.read_array_header_1_0
+            if version == (1, 0)
+            else np.lib.format.read_array_header_2_0
+        )
+        shape, fortran_order, dtype = read_header(handle)
+        if fortran_order or len(shape) < 2 or dtype.hasobject:
+            raise ValueError(
+                f"{path.name}:{key} is not a C-ordered (S, K, ...) numeric array."
+            )
+        row_shape = tuple(shape[1:])
+        row_bytes = int(np.prod(row_shape)) * dtype.itemsize
+        keep = min(int(n_components), shape[1])
+        out = np.empty((shape[0], keep, *shape[2:]), dtype=dtype)
+        for s in range(shape[0]):
+            row = np.frombuffer(_read_exactly(handle, row_bytes), dtype=dtype)
+            out[s] = row.reshape(row_shape)[:keep]
+    return out
+
+
 def load_iva_components(
     path: Path | str | None = None,
     *,
@@ -850,12 +918,18 @@ def load_iva_components(
     band: str | None = None,
     n_pca: int | None = None,
     processed_data_dir: Path | None = None,
+    components: int | None = None,
 ) -> IvaComponentResults:
     """Read one store entry, with its participant mapping.
 
     Either pass *path* directly, or the descriptor of the run
     (*experiment*, *condition*, *variant*, *music_type*, *n_pca*, and *band* when
     the run was band-restricted) and let the path be derived.
+
+    *components* keeps only the leading components of every component array,
+    streamed one recording at a time, so the rest is never held in memory. The
+    extras (and :attr:`~IvaComponentResults.n_components`) still describe the whole
+    run.
 
     :param path: Path to a stored ``.npz``. When given, every descriptor argument
         is ignored.
@@ -900,6 +974,7 @@ def load_iva_components(
     if not path.is_file():
         raise FileNotFoundError(f"No stored IVA components at {path}.")
 
+    _wait_until_readable(path)
     with np.load(path, allow_pickle=False) as stored:
         keys = set(stored.files)
         required = {
@@ -938,7 +1013,11 @@ def load_iva_components(
                 str(name) for name in stored["subject_conditions"]
             ),
             arrays={
-                key[len(_ARRAY_PREFIX) :]: stored[key]
+                key[len(_ARRAY_PREFIX) :]: (
+                    stored[key]
+                    if components is None
+                    else _read_leading_components(path, key, components)
+                )
                 for key in sorted(keys)
                 if key.startswith(_ARRAY_PREFIX)
             },

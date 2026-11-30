@@ -22,10 +22,9 @@ Pipeline (per subject):
    removing the 1/f tilt so the PCA is not dominated by absolute low-frequency
    power.
 2. **Trial average.** The z-scored power is epoch-averaged around every ``fam+``
-   onset. The epoch keeps a fixed ``pre_pad`` before onset and the paradigm's
-   post-onset span — ``0.5`` s stimulus + ``0.5`` s post-stimulus (see
-   :class:`src.definitions.constants.AssrEpoch`) — capped by the shortest
-   inter-onset gap so no epoch overlaps a neighbouring stimulus.
+   onset, on the paradigm's epoch (:class:`src.definitions.constants.AssrEpoch`),
+   its post-onset span capped by the shortest inter-onset gap so no epoch overlaps
+   another.
 3. **Channel PCA.** Each ``(freq, time)`` bin is an observation and each channel
    a variable; PCA is fit over the ``(n_freqs*win, n_channels)`` matrix and each
    kept component's score map, reshaped to ``(n_freqs, win)``, is stored.
@@ -36,18 +35,28 @@ Pipeline (per subject):
    reference keeps the convention well defined even when no 40 Hz response is
    present — and it has to be, because for later components a 40 Hz reference would
    be noise by construction. Subjects are ordered by participant ID.
-5. **Scalp topographies.** Each component's loading is plotted as a topomap, per
+5. **Trial-normalised TF maps.** Every TF map drawn is in units of the
+   pre-stimulus baseline, the reading every ASSR trial-locked map uses (stage 06,
+   §7): each subject's kept loadings are applied to its continuous z-scored power,
+   giving each component a continuous source, and every trial of every
+   (component, frequency) row is referenced to its own pre-onset mean, divided by
+   the pre-onset SD pooled over the subject's trials, and the median over trials
+   kept (:func:`src.analysis.assr_trials.baseline_tf_map`). The PCA is still fit on
+   the plain trial average (step 3), and the comparison table (step 7) still reads
+   that, so only the figures change.
+6. **Scalp topographies.** Each component's loading is plotted as a topomap, per
    participant and averaged — the record of what the channel reduction kept, since
    every spatial pattern orthogonal to these topographies is discarded. The
    retained / discarded channel-variance split is printed alongside.
-6. **Component comparison.** A summary table is printed with, per component, the
+7. **Component comparison.** A summary table is printed with, per component, the
    mean explained variance, the topography-consistency diagnostic and the
    driven-minus-baseline contrast in the ASSR band and across all frequencies —
    the evidence for whether a later component is the better steady-state carrier.
-7. **Unreduced reference** (``--no_unreduced_reference`` to skip). The same
+8. **Unreduced reference** (``--no_unreduced_reference`` to skip). The same
    trial-averaged power is plotted **before** the reduction, in channel space, as a
-   test reference: channel-mean TF maps, band-limited channel-mean time courses and
-   per-channel driven-minus-baseline topomaps. No polarity alignment is involved —
+   test reference: channel-mean TF maps and band-limited channel-mean time courses
+   (trial-normalised like the components: the channel mean of the z-scored power,
+   then step 5's reading), and per-channel driven-minus-baseline topomaps. No polarity alignment is involved —
    power has a fixed sign convention, so channel averages and the group mean are
    meaningful directly, which makes them a reference *for* the alignment rather than
    another thing to diagnose. The summaries are accumulated inside the same
@@ -58,15 +67,15 @@ Inputs (produced by stimulus alignment + the wavelet store jobs)::
 
     data/processed/<exp>/concatenated/<Condition>_ASSR.stimulus_onsets.npy
     data/processed/<exp>/concatenated/<Condition>_ASSR.metadata.csv
-    data/processed/<exp>/wavelets/broadband/<Condition>_ASSR__wavelet_power__*__freqdim1.npz
+    data/processed/<exp>/wavelets/<Condition>_ASSR/<participant>__wavelet_power__*.npy
 
 One ``RAW_CROPPED`` recording header is also opened (``preload=False``, no sample
 data) for the topomap electrode positions.
 
-The wavelet cache is ~tens of GB and ``savez_compressed`` stores it as a single
-deflate stream, so it is read **lazily** in one sequential pass: every channel
-block is decompressed once and immediately reduced to its ``(n_freqs, win)``
-trial average, keeping peak memory to a single subject's channel stack.
+The wavelets are tens of GB, so they are read **lazily**, one memory-mapped
+participant at a time: every channel block is read once and immediately reduced to
+its ``(n_freqs, win)`` trial average, keeping peak memory to a single subject's
+channel stack.
 
 Output plots::
 
@@ -78,7 +87,6 @@ The unreduced reference figures share that directory under the
 
 import argparse
 import sys
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,7 +97,6 @@ matplotlib.use("Agg")  # headless: no interactive display on the cluster
 import matplotlib.pyplot as plt  # noqa: E402
 import mne  # noqa: E402
 import numpy as np  # noqa: E402
-import numpy.lib.format as npformat  # noqa: E402
 import pandas as pd  # noqa: E402
 from scipy.stats import zscore  # noqa: E402
 from sklearn.decomposition import PCA  # noqa: E402
@@ -101,7 +108,7 @@ from src.analysis.pca_polarity import (  # noqa: E402
     apply_pc1_signs,
     topography_consistency,
 )
-from src.analysis.assr_trials import baseline_normalise  # noqa: E402
+from src.analysis.assr_trials import baseline_normalise, baseline_tf_map  # noqa: E402
 from src.definitions.constants import AssrEpoch, ProjectPaths  # noqa: E402
 from src.definitions.fields import (  # noqa: E402
     ConditionVariants,
@@ -109,6 +116,11 @@ from src.definitions.fields import (  # noqa: E402
     ExperimentNames,
     MusicTypeVariants,
     PreprocessedDataVariants,
+)
+from src.io.wavelet_store import (  # noqa: E402
+    WaveletSet,
+    find_wavelet_set,
+    wavelet_label_dir,
 )
 from src.preprocessing.pipeline import DatasetHandler  # noqa: E402
 
@@ -253,11 +265,15 @@ class UnreducedReference:
             and frequency over the driven interval.
         chan_base_mean: ``(n_subjects, n_channels, n_freqs)`` the same over the
             pre-onset baseline.
+        chan_mean_tf_baseline: ``(n_subjects, n_freqs, win)`` channel-mean maps in
+            baseline SD (the channel mean of the continuous z-scored power, trial-
+            normalised), or ``None`` when the pass was not asked for them.
     """
 
     chan_mean_tf: np.ndarray
     chan_stim_mean: np.ndarray
     chan_base_mean: np.ndarray
+    chan_mean_tf_baseline: np.ndarray | None = None
 
     def reordered(self, order: list[int]) -> "UnreducedReference":
         """Return a copy with subjects reordered by *order* (e.g. into PID order)."""
@@ -265,6 +281,11 @@ class UnreducedReference:
             self.chan_mean_tf[order],
             self.chan_stim_mean[order],
             self.chan_base_mean[order],
+            (
+                None
+                if self.chan_mean_tf_baseline is None
+                else self.chan_mean_tf_baseline[order]
+            ),
         )
 
     def channel_contrast(self, freq_mask: np.ndarray) -> np.ndarray:
@@ -405,9 +426,8 @@ def component_comparison(
 
 
 def stream_wavelet_pca(
-    npz_path: Path,
-    n_channels: int,
-    n_freqs: int,
+    wavelet_set: WaveletSet,
+    participants: list[str],
     onsets: np.ndarray,
     pre: int,
     post: int,
@@ -417,26 +437,26 @@ def stream_wavelet_pca(
     *,
     zscore_vs_recording: bool = True,
     baseline_mode: str | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, UnreducedReference]:
-    """Stream the whole wavelet cache once, reducing each subject to its TF maps.
+    trial_normalised: bool = False,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, int, UnreducedReference, np.ndarray | None
+]:
+    """Read every participant once, reducing each subject to its TF maps.
 
-    ``savez_compressed`` writes ``data.npy`` (shape ``(n_subj, n_channels*n_freqs,
-    n_times)``) as one sequential deflate stream, so it cannot be sliced randomly.
-    This reader decompresses one ``(n_freqs, n_times)`` channel block at a time,
-    z-scores it against the whole recording (optional) and epoch-averages it, then
-    once a subject's channel stack is complete collapses it to its leading component
-    TF maps and frees the stack. Peak memory is one subject's ``(n_channels,
+    Each subject's memory-mapped wavelets are read one ``(n_freqs, n_times)`` channel
+    block at a time, z-scored against the whole recording (optional) and
+    epoch-averaged; once a subject's channel stack is complete it is collapsed to its
+    leading component TF maps and freed. Peak memory is one subject's ``(n_channels,
     n_freqs, win)`` array, not the full multi-GB tensor. Keeping more components
-    costs one PCA fit per subject either way — the streaming read dominates.
+    costs one PCA fit per subject either way — the read dominates.
 
     The unreduced channel-space summaries (see :class:`UnreducedReference`) are taken
     from the same live stack, so the no-PCA reference figures cost no second pass and
     no extra memory beyond a few small arrays.
 
     Args:
-        npz_path: Path to the ``*__wavelet_power__*__freqdim1.npz`` cache.
-        n_channels: Number of EEG channels in the cache.
-        n_freqs: Number of wavelet frequencies in the cache.
+        wavelet_set: The condition's stored wavelets.
+        participants: Participants to read, in the subject order of the outputs.
         onsets: Stimulus onset sample indices.
         pre: Samples before each onset.
         post: Samples after each onset.
@@ -449,107 +469,102 @@ def stream_wavelet_pca(
             to its own pre-onset baseline before averaging, via
             :func:`epoch_average_baselined`, instead of the plain onset average. Use
             with ``zscore_vs_recording=False`` — the baseline reference replaces it.
+        trial_normalised: Also return every component's TF map, and the channel
+            mean in ``reference``, in baseline SD (module docstring, step 5). Costs a
+            second read of each subject's channels, right after the first, once its
+            loadings are known.
 
     Returns:
-        Tuple ``(tf_maps, loadings, explained, n_times, reference)``,
+        Tuple ``(tf_maps, loadings, explained, n_times, reference, tf_baseline)``,
         component-major: ``tf_maps`` is ``(n_components, n_subj, n_freqs, win)``,
         ``loadings`` is ``(n_components, n_subj, n_channels)`` channel topographies,
         ``explained`` is ``(n_components, n_subj)`` variance ratios, ``n_times`` is
-        the wavelet time length and ``reference`` holds the unreduced channel-space
-        summaries. Signs are left arbitrary here and aligned across participants,
-        per component, by the caller.
+        the wavelet time length, ``reference`` holds the unreduced channel-space
+        summaries and ``tf_baseline`` is ``(n_components, n_subj, n_freqs, win)``
+        trial-normalised maps, or ``None`` without *trial_normalised*. Signs are left
+        arbitrary here and aligned across participants, per component, by the
+        caller — on ``tf_baseline`` with the same signs as on ``tf_maps``.
     """
     win = pre + post
-    with zipfile.ZipFile(npz_path) as zf:
-        with zf.open("data.npy") as fh:
-            version = npformat.read_magic(fh)
-            if version == (1, 0):
-                shape, _, dtype = npformat.read_array_header_1_0(fh)
+    n_subj = len(participants)
+    n_channels, n_freqs = wavelet_set.n_channels, wavelet_set.n_freqs
+    # Component-major storage: axis 0 = component, axis 1 = subject. Every
+    # component is produced by the same code path, so none is special-cased.
+    tf_maps = np.zeros((n_components, n_subj, n_freqs, win), dtype=np.float64)
+    loadings = np.zeros((n_components, n_subj, n_channels), dtype=np.float64)
+    explained = np.zeros((n_components, n_subj), dtype=np.float64)
+    # Unreduced channel-space summaries, taken from the same live stack.
+    chan_mean_tf = np.zeros((n_subj, n_freqs, win), dtype=np.float64)
+    chan_stim_mean = np.zeros((n_subj, n_channels, n_freqs), dtype=np.float64)
+    chan_base_mean = np.zeros((n_subj, n_channels, n_freqs), dtype=np.float64)
+    tf_baseline = (
+        np.zeros((n_components, n_subj, n_freqs, win), dtype=np.float64)
+        if trial_normalised
+        else None
+    )
+    chan_mean_tf_baseline = (
+        np.zeros((n_subj, n_freqs, win), dtype=np.float64) if trial_normalised else None
+    )
+    n_times = 0
+    for subj, participant in enumerate(participants):
+        subject = wavelet_set.open(participant)
+        n_times = subject.shape[-1]
+        stack = np.empty((n_channels, n_freqs, win), dtype=np.float64)
+        for chan in range(n_channels):
+            block = np.asarray(subject[chan], dtype=np.float64)
+            if zscore_vs_recording:
+                block = zscore(block, axis=1)
+            if baseline_mode is None:
+                ev, _ = epoch_average(block, onsets, pre, post)  # (n_freqs, win)
             else:
-                shape, _, dtype = npformat.read_array_header_2_0(fh)
-            n_subj, n_feat_flat, n_times = shape
-            if n_feat_flat != n_channels * n_freqs:
-                raise ValueError(
-                    f"feature axis {n_feat_flat} != n_channels*n_freqs "
-                    f"{n_channels * n_freqs}"
+                ev, _ = epoch_average_baselined(
+                    block, onsets, pre, post, base_mask, baseline_mode
                 )
-
-            block_bytes = n_freqs * n_times * dtype.itemsize
-            # Component-major storage: axis 0 = component, axis 1 = subject. Every
-            # component is produced by the same code path, so none is special-cased.
-            tf_maps = np.zeros((n_components, n_subj, n_freqs, win), dtype=np.float64)
-            loadings = np.zeros((n_components, n_subj, n_channels), dtype=np.float64)
-            explained = np.zeros((n_components, n_subj), dtype=np.float64)
-            # Unreduced channel-space summaries, taken from the same live stack.
-            chan_mean_tf = np.zeros((n_subj, n_freqs, win), dtype=np.float64)
-            chan_stim_mean = np.zeros((n_subj, n_channels, n_freqs), dtype=np.float64)
-            chan_base_mean = np.zeros((n_subj, n_channels, n_freqs), dtype=np.float64)
-            for subj in range(n_subj):
-                stack = np.empty((n_channels, n_freqs, win), dtype=np.float64)
-                for chan in range(n_channels):
-                    buf = fh.read(block_bytes)
-                    block = np.frombuffer(
-                        buf, dtype=dtype, count=n_freqs * n_times
-                    ).reshape(n_freqs, n_times)
-                    if zscore_vs_recording:
-                        block = zscore(block, axis=1)
-                    if baseline_mode is None:
-                        ev, _ = epoch_average(
-                            block, onsets, pre, post
-                        )  # (n_freqs, win)
-                    else:
-                        ev, _ = epoch_average_baselined(
-                            block, onsets, pre, post, base_mask, baseline_mode
-                        )
-                    stack[chan] = ev
-                (
-                    tf_maps[:, subj],
-                    loadings[:, subj],
-                    explained[:, subj],
-                ) = channel_pca_tf_maps(stack, n_components)
-                # No-PCA reference summaries, while the stack is still alive.
-                chan_mean_tf[subj] = stack.mean(axis=0)
-                chan_stim_mean[subj] = stack[:, :, stim_mask].mean(axis=2)
-                chan_base_mean[subj] = stack[:, :, base_mask].mean(axis=2)
-                del stack
-                ev_summary = ", ".join(
-                    f"PC{c + 1} {explained[c, subj] * 100:.1f}%"
-                    for c in range(n_components)
-                )
-                print(
-                    f"  reduced subject {subj + 1}/{n_subj} ({ev_summary})",
-                    flush=True,
-                )
-    reference = UnreducedReference(chan_mean_tf, chan_stim_mean, chan_base_mean)
-    return tf_maps, loadings, explained, n_times, reference
+            stack[chan] = ev
+        (
+            tf_maps[:, subj],
+            loadings[:, subj],
+            explained[:, subj],
+        ) = channel_pca_tf_maps(stack, n_components)
+        # No-PCA reference summaries, while the stack is still alive.
+        chan_mean_tf[subj] = stack.mean(axis=0)
+        chan_stim_mean[subj] = stack[:, :, stim_mask].mean(axis=2)
+        chan_base_mean[subj] = stack[:, :, base_mask].mean(axis=2)
+        del stack
+        if trial_normalised:
+            # Continuous sources and channel mean of the same z-scored power: the
+            # loadings are only known now, so the channels are read a second time.
+            sources = np.zeros((n_components, n_freqs, n_times), dtype=np.float64)
+            channel_sum = np.zeros((n_freqs, n_times), dtype=np.float64)
+            for chan in range(n_channels):
+                block = np.asarray(subject[chan], dtype=np.float64)
+                if zscore_vs_recording:
+                    block = zscore(block, axis=1)
+                sources += loadings[:, subj, chan, None, None] * block
+                channel_sum += block
+            tf_baseline[:, subj] = baseline_tf_map(
+                sources, onsets, pre, post, base_mask
+            )
+            chan_mean_tf_baseline[subj] = baseline_tf_map(
+                channel_sum / n_channels, onsets, pre, post, base_mask
+            )
+            del sources, channel_sum
+        ev_summary = ", ".join(
+            f"PC{c + 1} {explained[c, subj] * 100:.1f}%" for c in range(n_components)
+        )
+        print(
+            f"  reduced subject {subj + 1}/{n_subj} ({participant}, {ev_summary})",
+            flush=True,
+        )
+    reference = UnreducedReference(
+        chan_mean_tf, chan_stim_mean, chan_base_mean, chan_mean_tf_baseline
+    )
+    return tf_maps, loadings, explained, n_times, reference, tf_baseline
 
 
 # --------------------------------------------------------------------------- #
 #  IO helpers                                                                 #
 # --------------------------------------------------------------------------- #
-def read_wavelet_metadata(npz_path: Path) -> tuple[np.ndarray, list[str], int]:
-    """Read the small metadata members and channel names from a wavelet cache.
-
-    Args:
-        npz_path: Path to the wavelet-power ``.npz`` cache.
-
-    Returns:
-        Tuple ``(freqs, channel_names, n_freqs)``. ``channel_names`` is recovered
-        from ``feature_names`` (layout ``channel * n_freqs + freq``).
-    """
-    with zipfile.ZipFile(npz_path) as zf:
-        with zf.open("freqs.npy") as fh:
-            freqs = npformat.read_array(fh, allow_pickle=True)
-        with zf.open("feature_names.npy") as fh:
-            feature_names = npformat.read_array(fh, allow_pickle=True)
-    n_freqs = len(freqs)
-    channel_names = [
-        str(feature_names[i * n_freqs]).split("@")[0]
-        for i in range(len(feature_names) // n_freqs)
-    ]
-    return np.asarray(freqs, dtype=float), channel_names, n_freqs
-
-
 def grid_shape(n_panels: int, max_cols: int = 5) -> tuple[int, int]:
     """Return ``(nrows, ncols)`` for a roughly square panel grid."""
     ncols = min(max_cols, n_panels)
@@ -612,6 +627,7 @@ def plot_pca_per_participant(
     title_suffix: str,
     plots_dir: Path,
     file_suffix: str = "",
+    unit: str = "score (a.u.)",
 ) -> None:
     """Grid of per-participant TF maps for ONE component, written to its own figure.
 
@@ -646,9 +662,7 @@ def plot_pca_per_participant(
         )
     for ax in flat[n_subj:]:
         ax.axis("off")
-    fig.colorbar(
-        im, ax=axes.ravel().tolist(), shrink=0.6, label=f"{pc_label} score (a.u.)"
-    )
+    fig.colorbar(im, ax=axes.ravel().tolist(), shrink=0.6, label=f"{pc_label} {unit}")
     fig.suptitle(
         f"Per-participant channel-PCA {pc_label} TF map — {title_suffix} "
         f"(agreeing {agreement})",
@@ -749,6 +763,7 @@ def plot_pca_group(
     title_suffix: str,
     plots_dir: Path,
     file_suffix: str = "",
+    unit: str = "score (a.u.)",
 ) -> None:
     """Group-average TF map per component, one panel each.
 
@@ -789,7 +804,7 @@ def plot_pca_group(
         ax.set_xlabel("Time relative to onset (s)")
         ax.set_ylabel("Frequency (Hz)")
         ax.legend(loc="upper right", fontsize=8)
-        fig.colorbar(im, ax=ax, shrink=0.9, label=f"{pc_label} score (a.u.)")
+        fig.colorbar(im, ax=ax, shrink=0.9, label=f"{pc_label} {unit}")
     fig.suptitle(
         f"Channel-PCA component TF maps, averaged over participants — {title_suffix}",
         y=1.03,
@@ -1014,7 +1029,7 @@ def plot_unreduced_channel_topomaps(
 # --------------------------------------------------------------------------- #
 #  Orchestration                                                              #
 # --------------------------------------------------------------------------- #
-def run_pca(args: argparse.Namespace) -> None:
+def run(args: argparse.Namespace) -> None:
     """Run the full channel-PCA reduction for one condition, writing all plots."""
     experiment = ExperimentNames(args.experiment)
     condition = ConditionVariants(args.condition)
@@ -1025,44 +1040,47 @@ def run_pca(args: argparse.Namespace) -> None:
     concat_dir = processed_dir / PreprocessedDataVariants.CONCATENATED.value
     onsets_path = concat_dir / f"{label}{ProjectPaths.STIMULUS_ONSETS_SUFFIX}"
     meta_path = concat_dir / f"{label}.metadata.csv"
-    wavelet_dir = processed_dir / "wavelets" / "broadband"
-    wavelet_matches = sorted(
-        wavelet_dir.glob(f"{label}__wavelet_power__*__freqdim1.npz")
-    )
+    try:
+        wavelet_set = find_wavelet_set(wavelet_label_dir(None, experiment, label))
+    except FileNotFoundError:
+        wavelet_set = None
 
     # A condition may not have been generated yet — skip cleanly instead of failing.
     missing = [p for p in (onsets_path, meta_path) if not p.exists()]
-    if missing or not wavelet_matches:
+    if missing or wavelet_set is None:
         print(
             f"[SKIP] {label}: missing inputs "
-            f"({[p.name for p in missing] + ([] if wavelet_matches else ['wavelet npz'])}).",
+            f"({[p.name for p in missing] + ([] if wavelet_set else ['wavelets'])}).",
             flush=True,
         )
         return
-    wavelet_path = wavelet_matches[0]
 
     save_root = Path(args.save_dir) if args.save_dir else ProjectPaths.PLOTS_PATH
-    plots_dir = save_root / "00-preprocessing" / "assr_wavelet_pca" / label
+    plots_dir = ProjectPaths.analysis_plots_dir(
+        "00-preprocessing", label, analysis_type="assr_wavelet_pca", root=save_root
+    )
     plots_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"=== {label} ===", flush=True)
-    print(f"wavelet : {wavelet_path}", flush=True)
+    print(f"wavelet : {wavelet_set.directory}", flush=True)
     print(f"plots   : {plots_dir}", flush=True)
 
     # ---- Load shared inputs -------------------------------------------------
     onsets = np.load(onsets_path)
     meta = pd.read_csv(meta_path, index_col=0)
     gaps = np.diff(onsets)
-    freqs, channel_names, n_freqs = read_wavelet_metadata(wavelet_path)
-    n_channels = len(channel_names)
+    freqs, channel_names = wavelet_set.freqs, wavelet_set.channel_names
+    n_freqs, n_channels = wavelet_set.n_freqs, wavelet_set.n_channels
 
-    # Subject index -> participant label (ordered by concatenated person index).
+    # Subject index -> participant label (ordered by concatenated person index); the
+    # wavelets are read in that same order, so index s means one person everywhere.
     idx_to_pid = dict(zip(meta[_PIDX_COL], meta[_PID_COL].astype(str).str.zfill(3)))
+    participants = [idx_to_pid[s] for s in sorted(idx_to_pid)]
 
     sfreq = args.sfreq
-    pre = int(round(args.pre_pad * sfreq))
-    # Paradigm window, only capped by the shortest gap so epochs never overlap.
-    post = min(int(round(args.post_window * sfreq)), int(gaps.min()))
+    # The paradigm window, its post-onset span capped so epochs never overlap.
+    pre = AssrEpoch.pre_onset_samples(sfreq)
+    post = AssrEpoch.post_onset_samples(sfreq, min_gap=int(gaps.min()))
     epoch_times = np.arange(-pre, post) / sfreq
     stim_mask = AssrEpoch.stimulus_mask(epoch_times)  # driven interval
     base_mask = epoch_times < 0.0  # pre-onset baseline
@@ -1086,27 +1104,22 @@ def run_pca(args: argparse.Namespace) -> None:
         f"zscore_vs_recording={args.zscore_vs_recording}",
         flush=True,
     )
-    if pre + post > int(gaps.min()):
-        print(
-            f"  WARNING: epoch ({pre + post} samples) exceeds the shortest "
-            f"inter-onset gap ({int(gaps.min())}) — the pre-onset baseline reaches "
-            f"into the previous stimulus.",
-            flush=True,
-        )
 
     # ---- Wavelet: single streaming pass, PCA per subject --------------------
-    print(f"Streaming wavelet cache ({wavelet_path.name}) ...", flush=True)
-    tf_maps, loadings, explained, n_times_wav, reference = stream_wavelet_pca(
-        wavelet_path,
-        n_channels,
-        n_freqs,
-        onsets,
-        pre,
-        post,
-        n_components,
-        stim_mask,
-        base_mask,
-        zscore_vs_recording=args.zscore_vs_recording,
+    print(f"Reading wavelets of {len(participants)} participant(s) ...", flush=True)
+    tf_maps, loadings, explained, n_times_wav, reference, tf_baseline = (
+        stream_wavelet_pca(
+            wavelet_set,
+            participants,
+            onsets,
+            pre,
+            post,
+            n_components,
+            stim_mask,
+            base_mask,
+            zscore_vs_recording=args.zscore_vs_recording,
+            trial_normalised=True,
+        )
     )
     n_subj = tf_maps.shape[1]
     print(
@@ -1121,6 +1134,7 @@ def run_pca(args: argparse.Namespace) -> None:
     # reproduce the notebook, which works in participant-ID order throughout.
     order = sorted(range(n_subj), key=lambda s: int(idx_to_pid.get(s, "9999")))
     tf_maps = tf_maps[:, order]
+    tf_baseline = tf_baseline[:, order]
     loadings = loadings[:, order]
     explained = explained[:, order]
     reference = reference.reordered(order)
@@ -1138,6 +1152,7 @@ def run_pca(args: argparse.Namespace) -> None:
         signs, anchor = align_pc1_signs(loadings[comp], channel_names=channel_names)
         loadings[comp] = apply_pc1_signs(loadings[comp], signs)
         tf_maps[comp] = apply_pc1_signs(tf_maps[comp], signs)
+        tf_baseline[comp] = apply_pc1_signs(tf_baseline[comp], signs)
         cons = topography_consistency(loadings[comp])
         consistency.append(cons)
         print(
@@ -1179,10 +1194,11 @@ def run_pca(args: argparse.Namespace) -> None:
     )
 
     # ---- Plots (one per-participant figure per component) --------------------
+    # The TF maps are drawn trial-normalised (module docstring, step 5).
     title_suffix = f"{condition.value}/{music_type.value} (n={n_subj})"
     for comp, pc_label in enumerate(pc_labels):
         plot_pca_per_participant(
-            tf_maps[comp],
+            tf_baseline[comp],
             explained[comp],
             epoch_times,
             freqs,
@@ -1192,6 +1208,7 @@ def run_pca(args: argparse.Namespace) -> None:
             f"{consistency[comp].n_agreeing}/{consistency[comp].n_subjects}",
             title_suffix,
             plots_dir,
+            unit="(baseline SD)",
         )
         plot_component_topomaps(
             loadings[comp],
@@ -1205,7 +1222,7 @@ def run_pca(args: argparse.Namespace) -> None:
             plots_dir,
         )
     plot_pca_group(
-        tf_maps,
+        tf_baseline,
         explained,
         consistency,
         epoch_times,
@@ -1214,6 +1231,7 @@ def run_pca(args: argparse.Namespace) -> None:
         pc_labels,
         title_suffix,
         plots_dir,
+        unit="(baseline SD)",
     )
 
     # ---- Pre-stimulus-baseline variant of the TF maps ------------------------
@@ -1224,14 +1242,13 @@ def run_pca(args: argparse.Namespace) -> None:
     # the z-scored ones rather than overwriting them.
     if args.baseline_mode != "none":
         print(
-            f"Streaming again for the pre-stimulus-baseline ({args.baseline_mode}) "
+            f"Reading again for the pre-stimulus-baseline ({args.baseline_mode}) "
             "TF-map variant ...",
             flush=True,
         )
-        tf_base, load_base, exp_base, _n_b, _ref_b = stream_wavelet_pca(
-            wavelet_path,
-            n_channels,
-            n_freqs,
+        tf_base, load_base, exp_base, _n_b, _ref_b, _tf_b = stream_wavelet_pca(
+            wavelet_set,
+            participants,
             onsets,
             pre,
             post,
@@ -1325,23 +1342,24 @@ def run_pca(args: argparse.Namespace) -> None:
         all_freqs = np.ones_like(band_mask, dtype=bool)
         stim_end = AssrEpoch.STIMULUS_DURATION_S
 
+        # Trial-normalised like the component maps.
         plot_unreduced_tf_maps(
-            reference.chan_mean_tf,
+            reference.chan_mean_tf_baseline,
             epoch_times,
             freqs,
             labels,
             args.assr_freq,
-            power_unit,
+            "baseline SD",
             title_suffix,
             plots_dir,
         )
         plot_unreduced_band_timecourses(
-            reference.chan_mean_tf,
+            reference.chan_mean_tf_baseline,
             freqs,
             band_mask,
             epoch_times,
             labels,
-            power_unit,
+            "baseline SD",
             stim_end,
             title_suffix,
             plots_dir,
@@ -1383,7 +1401,7 @@ def run_pca(args: argparse.Namespace) -> None:
     print(f"[DONE] {label}: plots written to {plots_dir}", flush=True)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _build_arg_parser() -> argparse.ArgumentParser:
     """Build the command-line argument parser."""
     parser = argparse.ArgumentParser(
         description=(
@@ -1426,23 +1444,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=250.0,
         help="Sampling rate of the concatenated / wavelet data.",
-    )
-    parser.add_argument(
-        "--pre_pad",
-        type=float,
-        default=AssrEpoch.PRE_ONSET_S,
-        help="Baseline kept before each onset (s).",
-    )
-    parser.add_argument(
-        "--post_window",
-        type=float,
-        default=AssrEpoch.POST_ONSET_S,
-        help=(
-            f"Post-onset epoch length (s), capped by the shortest inter-onset gap. "
-            f"Default {AssrEpoch.POST_ONSET_S} s = "
-            f"{AssrEpoch.STIMULUS_DURATION_S} s stimulus + "
-            f"{AssrEpoch.POST_STIMULUS_S} s post-stimulus."
-        ),
     )
     parser.add_argument(
         "--assr_freq",
@@ -1496,5 +1497,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def main(argv: list[str] | None = None) -> None:
+    """Parse arguments and run.
+
+    :param argv: Command-line arguments; ``None`` reads ``sys.argv``.
+    """
+    run(_build_arg_parser().parse_args(argv))
+
+
 if __name__ == "__main__":
-    run_pca(build_parser().parse_args())
+    main()

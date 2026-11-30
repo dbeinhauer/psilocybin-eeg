@@ -11,6 +11,8 @@ from scipy.stats import ConstantInputWarning, pearsonr
 
 from src.analysis.iva_quality import (
     ASSR_FREQ,
+    EPOCH_POST_S,
+    EPOCH_PRE_S,
     RESP_DURATION_S,
     SUBJECT_SIGN_ANCHOR,
     TF_ANCHOR_HALFWIDTH_HZ,
@@ -22,7 +24,6 @@ from src.analysis.iva_quality import (
     boxcar_correlation,
     compute_iva_quality,
     epoch_average,
-    subtract_epoch_baseline,
     equalize_subject_influence,
     frequency_band_mask,
     full_tf_group_mean,
@@ -50,8 +51,9 @@ N_TIMES = 600
 
 @pytest.fixture
 def onsets() -> np.ndarray:
-    """Evenly spaced onsets that all fit inside ``N_TIMES``."""
-    return np.arange(20, N_TIMES - 130, 60)
+    """Onsets one whole epoch apart, every epoch inside ``N_TIMES``."""
+    pre, post = round(EPOCH_PRE_S * SFREQ), round(EPOCH_POST_S * SFREQ)
+    return np.arange(pre, N_TIMES - post + 1, pre + post)
 
 
 @pytest.fixture
@@ -104,68 +106,6 @@ def _quality_inputs(onsets: np.ndarray, seed: int = 0):
 # ---------------------------------------------------------------------------
 
 
-class TestSubtractEpochBaseline:
-    @pytest.fixture
-    def mask(self):
-        m = np.zeros(40, dtype=bool)
-        m[:10] = True
-        return m
-
-    def test_every_frequency_lands_at_zero_baseline(self, mask):
-        rng = np.random.default_rng(0)
-        averaged = rng.normal(size=(2, 3, 5, 40)) + np.arange(5)[:, None] * 10.0
-        out = subtract_epoch_baseline(averaged, mask)
-        assert np.allclose(out[..., mask].mean(axis=-1), 0.0, atol=1e-12)
-
-    def test_each_frequency_gets_its_own_baseline(self, mask):
-        # Frequencies offset by wildly different amounts; all must be removed.
-        averaged = np.zeros((1, 1, 4, 40))
-        offsets = np.array([0.0, 100.0, -7.0, 3.5])
-        averaged += offsets[:, None]
-        averaged[..., 20:] += 2.0  # a common response on top
-        out = subtract_epoch_baseline(averaged, mask)
-        assert np.allclose(out[..., :10], 0.0)
-        assert np.allclose(out[..., 20:], 2.0)
-
-    def test_nothing_is_divided(self, mask):
-        # A pure scale change must pass straight through: no SD normalisation.
-        rng = np.random.default_rng(1)
-        averaged = rng.normal(size=(1, 2, 3, 40))
-        assert np.allclose(
-            subtract_epoch_baseline(averaged * 7.0, mask),
-            subtract_epoch_baseline(averaged, mask) * 7.0,
-        )
-
-    def test_equals_per_trial_subtraction_before_averaging(self, mask):
-        """The identity the helper rests on: epoch_average is a MEAN, and mean is linear.
-
-        Referencing each trial to its own baseline and then averaging gives exactly the
-        same map as averaging first and subtracting the average's baseline — so the
-        correction can be applied once, afterwards, instead of re-epoching.
-        """
-        rng = np.random.default_rng(2)
-        trials = rng.normal(size=(6, 3, 40))  # (trials, freqs, epoch samples)
-        per_trial_then_mean = (
-            trials - trials[..., mask].mean(axis=-1, keepdims=True)
-        ).mean(axis=0)
-        mean_then_subtract = subtract_epoch_baseline(trials.mean(axis=0), mask)
-        assert np.allclose(per_trial_then_mean, mean_then_subtract)
-
-    def test_input_is_not_mutated(self, mask):
-        averaged = np.ones((1, 1, 2, 40))
-        before = averaged.copy()
-        subtract_epoch_baseline(averaged, mask)
-        np.testing.assert_array_equal(averaged, before)
-
-    def test_rejects_a_mask_of_the_wrong_length(self):
-        with pytest.raises(ValueError, match="baseline_mask must be"):
-            subtract_epoch_baseline(np.zeros((1, 2, 40)), np.ones(10, dtype=bool))
-
-    def test_rejects_an_empty_mask(self):
-        with pytest.raises(ValueError, match="no pre-onset sample"):
-            subtract_epoch_baseline(np.zeros((1, 2, 40)), np.zeros(40, dtype=bool))
-
-
 class TestEpochAverage:
     def test_averages_constant_windows(self) -> None:
         arr = np.zeros((2, 100))
@@ -193,19 +133,23 @@ class TestEpochAverage:
 
 class TestOnsetWindow:
     def test_post_capped_by_shortest_gap(self) -> None:
-        # Gaps of 30 samples are shorter than EPOCH_POST_S * sfreq (= 100).
-        pre, post = onset_window(np.arange(0, 300, 30), N_TIMES, SFREQ)
-        assert post == 30
-        assert pre == 10  # EPOCH_PRE_S = 0.1 s at 100 Hz
+        # 100-sample gaps leave 100 - pre after the baseline, under EPOCH_POST_S.
+        pre, post = onset_window(np.arange(0, 500, 100), N_TIMES, SFREQ)
+        assert pre + post == 100
 
-    def test_uncapped_when_onsets_far_apart(self) -> None:
-        _pre, post = onset_window(np.array([0, 500]), 1000, SFREQ)
-        assert post == 100  # EPOCH_POST_S = 1.0 s at 100 Hz
+    def test_gap_without_room_for_the_stimulus_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="overlap"):
+            onset_window(np.arange(0, 300, 30), N_TIMES, SFREQ)
+
+    def test_window_is_the_paradigm_s(self) -> None:
+        pre, post = onset_window(np.array([0, 500]), 1000, SFREQ)
+        assert pre == round(EPOCH_PRE_S * SFREQ)
+        assert post == round(EPOCH_POST_S * SFREQ)
 
     def test_ignores_onsets_past_the_time_axis(self) -> None:
-        # The 5-sample gap lies beyond n_times and must not shrink the window.
+        # The 5-sample gap lies beyond n_times and must not be checked.
         _pre, post = onset_window(np.array([10, 900, 905]), 500, SFREQ)
-        assert post == 100
+        assert post == round(EPOCH_POST_S * SFREQ)
 
 
 class TestOnsetAverage:

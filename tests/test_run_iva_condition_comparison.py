@@ -32,6 +32,7 @@ from src.analysis.iva_condition_comparison import (  # noqa: E402
     decompose_channel_iva,
     slice_to_band,
 )
+from src.definitions.constants import AssrEpoch  # noqa: E402
 from src.definitions.frequency import band_token, resolve_band_range  # noqa: E402
 from src.analysis.data_representations import (  # noqa: E402
     AnalysisData,
@@ -57,8 +58,9 @@ COHORT = {
     ConditionVariants.PLACEBO: [21, 3, 11, 7],
     ConditionVariants.PSILOCYBIN: [3, 11, 7, 33],
 }
-# ASSR-like: one stimulus every 315 samples, plus one past the end of the window.
-ONSETS = np.append(np.arange(60, N_TIMES, 315), 99_999)
+# ASSR-like: one stimulus every 315 samples, the first with a whole baseline before
+# it, plus one past the end of the window.
+ONSETS = np.append(np.arange(AssrEpoch.pre_onset_samples(SFREQ), N_TIMES, 315), 99_999)
 FREQS = np.linspace(1.0, 50.0, N_FREQS)
 
 
@@ -175,7 +177,7 @@ def _out_dir(save_dir: Path, spectrum: str = "broadband", n_pca: int = 3) -> Pat
     return (
         save_dir
         / _STAGE_DIR
-        / "Joined_ASSR"
+        / "JoinedSeparate_ASSR"
         / spectrum
         / _ANALYSIS_DIR
         / f"pca_{n_pca}"
@@ -211,11 +213,8 @@ class TestCliDefaults:
         assert args.n_channels is None
         assert args.n_times is None
 
-    def test_caches_are_opt_in(self):
-        """Neither cache may be written unless asked for."""
-        args = _build_arg_parser().parse_args([])
-        assert args.reuse_wavelets is False
-        assert args.subset_cache is False
+    def test_wavelet_reuse_is_opt_in(self):
+        assert _build_arg_parser().parse_args([]).reuse_wavelets is False
 
     def test_the_stimulus_average_is_on_by_default(self):
         assert _build_arg_parser().parse_args([]).skip_onset_average is False
@@ -338,6 +337,16 @@ class TestDecompose:
             )
 
 
+def _trial_normalised(arr, onsets, pre, post, mask):
+    """By hand: every trial minus its own baseline mean, over the baseline SD pooled
+    across trials, then the median over trials."""
+    trials = np.stack([arr[..., o - pre : o + post] for o in onsets], axis=-2)
+    base = trials[..., mask]
+    centred = trials - base.mean(axis=-1, keepdims=True)
+    spread = np.sqrt((base.std(axis=-1, ddof=1) ** 2).mean(axis=-1, keepdims=True))
+    return np.median(centred / spread[..., None], axis=-2)
+
+
 class TestOnsetAverage:
     @pytest.fixture
     def sources(self):
@@ -361,7 +370,7 @@ class TestOnsetAverage:
         )
         assert onset_tf.shape[3] <= 315
 
-    def test_matches_a_hand_computed_mean(self, sources):
+    def test_matches_a_hand_computed_trial_normalised_map(self, sources):
         onset_tf, epoch_times, _ = _onset_average(
             sources, ONSETS, label="t", n_times=N_TIMES, sfreq=SFREQ, min_onsets=1
         )
@@ -370,20 +379,24 @@ class TestOnsetAverage:
         fitting = [
             int(o) for o in ONSETS if 0 <= int(o) - pre and int(o) + post <= N_TIMES
         ]
-        manual = np.mean([sources[..., o - pre : o + post] for o in fitting], axis=0)
-        # Each frequency is then referenced to its own pre-onset mean, so the hand
-        # computation has to do the same. Doing it per trial BEFORE the mean would give
-        # the identical answer — epoch_average is a plain mean and the mean is linear —
-        # which is exactly why the correction is applied once, afterwards.
-        manual -= manual[..., epoch_times < 0.0].mean(axis=-1, keepdims=True)
-        np.testing.assert_allclose(onset_tf, manual, rtol=1e-12, atol=1e-12)
+        manual = _trial_normalised(sources, fitting, pre, post, epoch_times < 0.0)
+        np.testing.assert_allclose(onset_tf, manual, rtol=1e-10, atol=1e-12)
 
-    def test_the_baseline_is_removed_per_frequency(self, sources):
-        onset_tf, epoch_times, _ = _onset_average(
+    def test_each_recordings_own_scale_cancels(self, sources):
+        """Every recording is one condition: its z-score must not reach the map."""
+        scale = np.array([3.0, 0.2, 1.0, 7.0])[:, None, None, None]
+        base, _t, _m = _onset_average(
             sources, ONSETS, label="t", n_times=N_TIMES, sfreq=SFREQ, min_onsets=1
         )
-        baseline = onset_tf[..., epoch_times < 0.0].mean(axis=-1)
-        assert np.allclose(baseline, 0.0, atol=1e-12)
+        scaled, _t, _m = _onset_average(
+            scale * sources + 2.0,
+            ONSETS,
+            label="t",
+            n_times=N_TIMES,
+            sfreq=SFREQ,
+            min_onsets=1,
+        )
+        np.testing.assert_allclose(scaled, base, rtol=1e-9, atol=1e-12)
 
     def test_no_onsets_returns_none(self, sources):
         assert (
@@ -416,10 +429,10 @@ class TestOnsetAverage:
 
 
 class TestProductName:
-    """The run is named ``Joined_<MusicType>`` — never the pooled *data* label.
+    """The run is named ``JoinedSeparate_<MusicType>`` — never the pooled *data* label.
 
     The wavelet transform appends its representation to the data label
-    ("Joined_ASSR (wavelet power 1-50 Hz)"). That describes the array, but it is
+    ("JoinedSeparate_ASSR (wavelet power 1-50 Hz)"). That describes the array, but it is
     unfit to name a path: it would put spaces, parentheses and a frequency range
     into the plot directory and every figure filename, and disagree with the
     component store, which names the condition from the enum.
@@ -428,7 +441,7 @@ class TestProductName:
     def test_the_plot_directory_is_the_canonical_name(self, tmp_path, stub_loaders):
         main(_argv(tmp_path, "--skip_onset_average"))
         stage = tmp_path / _STAGE_DIR
-        assert [p.name for p in stage.iterdir()] == ["Joined_ASSR"]
+        assert [p.name for p in stage.iterdir()] == ["JoinedSeparate_ASSR"]
 
     def test_no_representation_suffix_reaches_any_path(self, tmp_path, stub_loaders):
         main(_argv(tmp_path, "--skip_onset_average"))
@@ -446,8 +459,8 @@ class TestProductName:
             p.name for p in (_out_dir(tmp_path) / "participants").glob("*.png")
         )
         assert names == [
-            "condition_tf_ic02_participants_Joined_ASSR.png",
-            "condition_topomap_ic02_participants_Joined_ASSR.png",
+            "condition_tf_ic02_participants_JoinedSeparate_ASSR.png",
+            "condition_topomap_ic02_participants_JoinedSeparate_ASSR.png",
         ], names
 
     def test_the_plot_tree_and_the_store_agree_on_the_condition(
@@ -465,13 +478,15 @@ class TestProductName:
         )
         entries = list_iva_results(ExperimentNames.ASSR, processed_data_dir=store)
         # The store names the condition from the enum; the plot tree must match it.
-        assert [p.parent.name for p in entries] == [ConditionVariants.JOINED.value]
+        assert [p.parent.name for p in entries] == [
+            ConditionVariants.JOINED_SEPARATE.value
+        ]
         # pca_<n> -> <analysis type> -> <spectrum> -> the run's product name.
         assert (
             _out_dir(tmp_path).parents[2].name
-            == f"{ConditionVariants.JOINED.value}_{MusicTypeVariants.ASSR.value}"
+            == f"{ConditionVariants.JOINED_SEPARATE.value}_{MusicTypeVariants.ASSR.value}"
         )
-        assert load_iva_components(entries[0]).label == "Joined_ASSR"
+        assert load_iva_components(entries[0]).label == "JoinedSeparate_ASSR"
 
 
 class TestEndToEnd:
@@ -508,8 +523,8 @@ class TestEndToEnd:
             p.name for p in (_out_dir(tmp_path) / "participants").glob("*.png")
         )
         assert names == [
-            "condition_tf_ic02_participants_Joined_ASSR.png",
-            "condition_topomap_ic02_participants_Joined_ASSR.png",
+            "condition_tf_ic02_participants_JoinedSeparate_ASSR.png",
+            "condition_topomap_ic02_participants_JoinedSeparate_ASSR.png",
         ], names
 
     def test_an_out_of_range_component_raises(self, tmp_path, stub_loaders):
@@ -531,21 +546,10 @@ class TestEndToEnd:
         assert sorted(p.name for p in bands.glob("*.png")) == [
             "gamma_condition_mean_tf_maps.png",
             "gamma_condition_mean_topomaps.png",
+            "gamma_iva_condition_isc.png",
         ]
         # The band prefix never leaks into the broadband tree.
         assert not any(p.name.startswith("gamma_") for p in broadband.rglob("*.png"))
-
-    def test_the_subset_cache_is_written_only_when_asked(
-        self, tmp_path, stub_loaders, monkeypatch
-    ):
-        cache = tmp_path / "subset_cache"
-        monkeypatch.setattr(
-            run_iva_condition_comparison,
-            "resolve_notebook_wavelet_cache_dir",
-            lambda experiment_name: cache,
-        )
-        main(_argv(tmp_path, "--skip_onset_average"))
-        assert not cache.exists(), "the cache was written without --subset_cache"
 
     def test_psilo_music_defaults_to_both_music_types(
         self, tmp_path, stub_loaders, monkeypatch
@@ -584,8 +588,8 @@ class TestComponentStore:
     def _load(self, store, n_pca=3, band=None):
         return load_iva_components(
             experiment=ExperimentNames.ASSR,
-            condition=ConditionVariants.JOINED,
-            variant=IvaVariants.CHANNEL_JOINED,
+            condition=ConditionVariants.JOINED_SEPARATE,
+            variant=IvaVariants.CHANNEL_JOINED_SEPARATE,
             music_type=MusicTypeVariants.ASSR,
             band=band,
             n_pca=n_pca,
@@ -695,8 +699,10 @@ class TestComponentStore:
             )
         )
         entries = list_iva_results(ExperimentNames.ASSR, processed_data_dir=store)
-        assert [p.parent.name for p in entries] == ["Joined"]
-        assert entries[0].name == "iva_channel_joined__ASSR__broadband__pca3.npz"
+        assert [p.parent.name for p in entries] == ["JoinedSeparate"]
+        assert (
+            entries[0].name == "iva_channel_joined_separate__ASSR__broadband__pca3.npz"
+        )
 
     def test_a_band_run_stores_a_separate_entry(self, tmp_path, stub_loaders):
         store = tmp_path / "processed"
@@ -716,8 +722,8 @@ class TestComponentStore:
             for p in list_iva_results(ExperimentNames.ASSR, processed_data_dir=store)
         )
         assert names == [
-            "iva_channel_joined__ASSR__broadband__pca3.npz",
-            "iva_channel_joined__ASSR__gamma__pca3.npz",
+            "iva_channel_joined_separate__ASSR__broadband__pca3.npz",
+            "iva_channel_joined_separate__ASSR__gamma__pca3.npz",
         ]
         gamma = self._load(store, band="gamma")
         assert gamma.freqs.max() <= 50.0
