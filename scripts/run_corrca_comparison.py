@@ -43,7 +43,12 @@ wrote:
   ``condition_mean_tf_maps`` draws it without the difference row: the whole
   recording (participants equal-weighted) and the onset-locked average (each trial
   in its pre-onset SD). One row per (fit, condition): a fit's Placebo above its
-  Psilocybin, the next fit's pair below, one colour scale per fit and component;
+  Psilocybin, the next fit's pair below, one colour scale per fit and component.
+  A band fit's maps are its filters on the **broadband input** (every frequency of
+  the wavelet cache, ``--wavelet_data_dir``), what it picks up across 1-50 Hz and
+  not only on the band it was fitted on; the band edges are marked. This is the
+  band-swap reading (``run_corrca_band_swap.py``), computed here in one pass over
+  each condition's cache, so that job need not have run;
 * **the two terms of the ISC** — ``R_w``'s (the variance the component carries) and
   ``R_b``'s (its covariance with the other participants) per condition and per
   participant, from the stored sources, each per unit filter norm so fits of other
@@ -97,6 +102,7 @@ import logging
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -121,9 +127,14 @@ from scripts.analysis_common import (  # noqa: E402
 
 # The fits' own stimulus average, so the maps are the fits' condition_mean_tf_maps.
 from scripts.run_iva_condition_comparison import _onset_average  # noqa: E402
+from scripts.run_assr_snr_grid import _cache_frequency_grid  # noqa: E402
+
+# The band-swap reading, so a band fit's broadband TF maps are what that job draws.
+from scripts.run_corrca_band_swap import project_swaps  # noqa: E402
 from scripts.run_corrca_snr_grid import (  # noqa: E402
     _STORE_CONDITIONS,
     BAND_SWAPPED_READING,
+    _embed,
 )
 from src.analysis.corrca import (  # noqa: E402
     condition_variance_terms,
@@ -149,6 +160,11 @@ from src.io.iva_store import (  # noqa: E402
     load_iva_components,
 )
 from src.io.loading import load_snr_courses  # noqa: E402
+from src.io.wavelet_store import (  # noqa: E402
+    find_wavelet_set,
+    iter_wavelet_subjects,
+    wavelet_label_dir,
+)
 from src.visualization.corrca_plots import (  # noqa: E402
     plot_comparison_courses,
     plot_comparison_metrics,
@@ -202,6 +218,14 @@ class Fit(NamedTuple):
     swap_csv: Path | None
 
 
+class TfInput(NamedTuple):
+    """Where one condition's stored sources sit in time and in the cohort."""
+
+    participants: list[str]
+    times: np.ndarray
+    onsets: np.ndarray | None
+
+
 class Entry(NamedTuple):
     """One position on the comparison's x axis."""
 
@@ -237,6 +261,10 @@ class FitReading:
     tf_onset: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     tf_freqs: np.ndarray | None = None
     epoch_marks: list[float] | None = None
+    #: A band fit's conditions, left for :func:`read_band_tf_maps` to read its TF
+    #: maps on the broadband input; empty for a broadband fit.
+    tf_inputs: dict[str, TfInput] = field(default_factory=dict)
+    sfreq: float = 0.0
 
 
 def _band_token(band: str) -> str | None:
@@ -471,43 +499,159 @@ def read_store(reading: FitReading, n: int) -> None:
             f"[{fit.label}] CC {row.component} {row.condition}: R_w term "
             f"{row.within:.4g}, R_b term {row.between:.4g}, ISC {row.isc:.4f}"
         )
-    read_tf_maps(reading, results, by_condition)
+    inputs = {
+        condition: TfInput(
+            participants[condition],
+            results.times_for(condition)
+            if results.segment_conditions
+            else np.asarray(results.times, dtype=float),
+            results.stimulus_onsets(condition),
+        )
+        for condition in by_condition
+    }
+    reading.sfreq = float(results.sfreq)
+    if fit.prefix:
+        # A band fit's maps are its filters on the broadband input, so they show what
+        # it picks up at every frequency, not only on the band it was fitted on.
+        reading.tf_inputs = inputs
+        return
+    reading.tf_freqs = np.asarray(results.freqs, dtype=float)
+    for condition, sources in by_condition.items():
+        add_tf_maps(reading, condition, sources, inputs[condition])
 
 
 #: Stimulus epochs a condition needs before its onset average is drawn (the fits').
 MIN_ONSETS = 5
 
 
-def read_tf_maps(
-    reading: FitReading,
-    results: IvaComponentResults,
-    by_condition: dict[str, np.ndarray],
+def add_tf_maps(
+    reading: FitReading, condition: str, sources: np.ndarray, tf_input: TfInput
 ) -> None:
-    """Each condition's group-mean TF maps, as the fit's ``condition_mean_tf_maps``
+    """One condition's group-mean TF maps, as the fit's ``condition_mean_tf_maps``
     draws them: the whole recording with every participant equal-weighted, and the
-    onset-locked average, each trial in its pre-onset SD, median over trials."""
-    reading.tf_freqs = np.asarray(results.freqs, dtype=float)
-    for condition, sources in by_condition.items():
-        times = (
-            results.times_for(condition)
-            if results.segment_conditions
-            else np.asarray(results.times, dtype=float)
+    onset-locked average, each trial in its pre-onset SD, median over trials.
+
+    :param sources: ``(participants, n, F, T)`` component TF maps of the condition.
+    """
+    reading.tf_whole[condition] = (
+        equalize_subject_influence(sources).mean(axis=0),
+        tf_input.times,
+    )
+    averaged = _onset_average(
+        sources,
+        tf_input.onsets,
+        label=f"{reading.fit.label}, {condition}",
+        n_times=sources.shape[-1],
+        sfreq=reading.sfreq,
+        min_onsets=MIN_ONSETS,
+    )
+    if averaged is not None:
+        onset_tf, epoch_times, reading.epoch_marks = averaged
+        reading.tf_onset[condition] = (onset_tf.mean(axis=0), epoch_times)
+
+
+def read_band_tf_maps(
+    readings: list[FitReading], n: int, args: argparse.Namespace
+) -> np.ndarray | None:
+    """The TF maps of every band fit read on the broadband input.
+
+    Each band fit's filters are applied to every frequency of the wavelet cache, the
+    input z-scored along time per (channel, frequency) and condition over the fit's own
+    time axis, as the band-swap reading does (``run_corrca_band_swap.py``). Because
+    that z-score is per frequency, the input at the band's bins is exactly what the fit
+    was handed. One pass over each condition's cache serves every band fit. A missing
+    cache, participant or sample range is a warning and a gap.
+
+    :param readings: Every fit read; only those with ``tf_inputs`` are projected.
+    :param n: Leading components projected.
+    :return: The cache's frequency grid, or ``None`` when nothing was projected.
+    """
+    pending = [r for r in readings if r.tf_inputs]
+    if not pending:
+        return None
+    experiment = ExperimentNames(args.experiment)
+    conditions = [c for c in args.conditions if any(c in r.tf_inputs for r in pending)]
+    try:
+        wavelet_sets = {
+            c: find_wavelet_set(
+                wavelet_label_dir(
+                    args.wavelet_data_dir, experiment, f"{c}_{args.music_type}"
+                )
+            )
+            for c in conditions
+        }
+    except FileNotFoundError as error:
+        _logger.warning(
+            f"no broadband wavelet cache ({error}): no TF maps for the band fits."
         )
-        reading.tf_whole[condition] = (
-            equalize_subject_influence(sources).mean(axis=0),
-            times,
+        return None
+    cache_freqs = _cache_frequency_grid(wavelet_sets, conditions)
+    read_channels = list(wavelet_sets[conditions[0]].channel_names)
+    if any(list(w.channel_names) != read_channels for w in wavelet_sets.values()):
+        raise ValueError("The conditions' caches differ in their channels.")
+    projected_any = False
+    for condition in conditions:
+        wavelet_set = wavelet_sets[condition]
+        cached = set(wavelet_set.participants)
+        readers = []  # (reading, its input, its filters on the cache's channels)
+        for r in pending:
+            tf_input = r.tf_inputs.get(condition)
+            if tf_input is None:
+                continue
+            missing = [p for p in tf_input.participants if p not in cached]
+            if missing:
+                _logger.warning(
+                    f"[{r.fit.label}] {condition}: {missing} not in the wavelet cache "
+                    f"{wavelet_set.directory}: no broadband TF maps."
+                )
+                continue
+            filters = _embed(r.maps["filter"][:n], list(r.channels), read_channels)
+            readers.append((r, tf_input, filters))
+        if not readers:
+            continue
+        participants = list(
+            dict.fromkeys(p for _, t, _ in readers for p in t.participants)
         )
-        averaged = _onset_average(
-            sources,
-            results.stimulus_onsets(condition),
-            label=f"{reading.fit.label}, {condition}",
-            n_times=sources.shape[-1],
-            sfreq=results.sfreq,
-            min_onsets=MIN_ONSETS,
+        n_times = max(t.times.size for _, t, _ in readers)
+        available = wavelet_set.open(participants[0]).shape[-1]
+        if available < n_times:
+            _logger.warning(
+                f"[{condition}] the wavelet cache holds {available} samples, the "
+                f"stores {n_times}: no broadband TF maps for this condition."
+            )
+            continue
+        rows = [{p: i for i, p in enumerate(t.participants)} for _, t, _ in readers]
+        out = [
+            np.empty(
+                (len(t.participants), f.shape[0], cache_freqs.size, t.times.size),
+                np.float32,
+            )
+            for _, t, f in readers
+        ]
+        _logger.info(
+            f"[{condition}] band fits on the broadband input: "
+            f"{[r.fit.label for r, _, _ in readers]}, {len(participants)} "
+            f"participant(s) from {wavelet_set.directory}"
         )
-        if averaged is not None:
-            onset_tf, epoch_times, reading.epoch_marks = averaged
-            reading.tf_onset[condition] = (onset_tf.mean(axis=0), epoch_times)
+        started = time.time()
+        for name, block in iter_wavelet_subjects(
+            wavelet_set, participants, n_times=n_times
+        ):
+            wanted = [i for i in range(len(readers)) if name in rows[i]]
+            # Each fit's input z-scored over its own time axis, as it was handed.
+            for length in {readers[i][1].times.size for i in wanted}:
+                same = [i for i in wanted if readers[i][1].times.size == length]
+                swaps = {i: (readers[i][2], False, slice(None)) for i in same}
+                for i, value in project_swaps(block[..., :length], swaps).items():
+                    out[i][rows[i][name]] = value
+            del block
+            _logger.info(f"[{condition}]   {name} ({time.time() - started:.0f}s)")
+        for (r, tf_input, _), sources in zip(readers, out):
+            r.tf_freqs = cache_freqs
+            add_tf_maps(r, condition, sources, tf_input)
+        del out
+        projected_any = True
+    return cache_freqs if projected_any else None
 
 
 def read_isc_csvs(reading: FitReading, n: int) -> None:
@@ -734,6 +878,7 @@ def run(args: argparse.Namespace) -> None:
         f"writing to {out_dir}"
     )
     readings = [read_fit(fit, n, args, e.band) for e in entries for fit in e.fits]
+    cache_freqs = read_band_tf_maps(readings, n, args)
     labels = [e.label for e in entries]
     title = f"CorrCA, {args.compare} comparison — {args.music_type}"
 
@@ -794,6 +939,29 @@ def run(args: argparse.Namespace) -> None:
 
     # One row per (entry, condition), each entry's conditions on consecutive rows.
     marks = next((r.epoch_marks for r in readings if r.epoch_marks), None)
+    band_note, band_edges = "", []
+    if cache_freqs is not None:
+        projected = {r.fit.entry for r in readings if r.tf_inputs and r.tf_whole}
+        on_broadband = [e for e in entries if e.band is not None and e.label in projected]
+        # Only an edge inside the cache's grid separates in-band from out-of-band rows.
+        band_edges = sorted(
+            {
+                edge
+                for e in on_broadband
+                for edge in _band_range(e.band)
+                if cache_freqs.min() < edge < cache_freqs.max()
+            }
+        )
+        on_broadband = [e.label for e in on_broadband]
+        band_note = (
+            f"\n{', '.join(on_broadband)}: its filters on the broadband input "
+            f"({cache_freqs.min():g}-{cache_freqs.max():g} Hz), not only on its band"
+            + (
+                f"; band edge {', '.join(f'{e:g}' for e in band_edges)} Hz marked"
+                if band_edges
+                else ""
+            )
+        )
     for attr, suffix, what, epoch_marks in (
         ("tf_whole", "", "whole recording, participants equal-weighted", None),
         (
@@ -814,8 +982,8 @@ def run(args: argparse.Namespace) -> None:
             tf_rows,
             n,
             title=f"{title}: condition-mean TF maps, {what}; one colour scale per "
-            "fit and component",
-            freq_marks=[ASSR_FREQ],
+            f"fit and component{band_note}",
+            freq_marks=[ASSR_FREQ, *band_edges],
             epoch_marks=epoch_marks,
             save_path=out_dir / f"{prefix}{STEM}_tf_maps{suffix}.png",
         )
@@ -960,6 +1128,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Processed-data root of the stores.",
+    )
+    paths.add_argument(
+        "--wavelet_data_dir",
+        type=Path,
+        default=None,
+        help="Processed-data root of the wavelet cache, which a band fit's TF maps "
+        "are read on (its filters at every frequency).",
     )
     paths.add_argument(
         "--fit_plots_dir",

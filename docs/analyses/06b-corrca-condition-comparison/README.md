@@ -758,7 +758,11 @@ each with `corrca_comparison_metrics.{png,csv}`, `_topomap_filter.png`,
 `_topomap_pattern.png`, `_tf_maps.png` and `_tf_maps_onset.png` (each condition's
 group-mean TF map, the fit's `condition_mean_tf_maps` without the difference row: one
 row per fit and condition, a fit's Placebo above its Psilocybin, one colour scale per
-fit and component), `_snr_course.png`, `_variance_terms.{png,csv}` (+
+fit and component; a band fit's rows are its filters on the broadband input, every
+frequency of the wavelet cache, with the band edges marked, so the figure shows what
+each fit's topography picks up across 1-50 Hz and not only on the band it was fitted
+on — the band-swap reading of `run_band_swap.pbs`, computed by the comparison itself
+in one pass over each condition's cache), `_snr_course.png`, `_variance_terms.{png,csv}` (+
 `_variance_terms_tests.csv`) and `_variance_shift.{png,csv}`.
 
 ## 6. Not here yet
