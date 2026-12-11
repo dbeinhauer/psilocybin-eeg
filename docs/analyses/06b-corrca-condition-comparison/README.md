@@ -15,6 +15,7 @@ compared panel for panel.
 | Decompose, compare, store: time axis (`JoinedTracks`) | `scripts/run_corrca_condition_tracks.py` | `run_condition_tracks.pbs` |
 | Decompose, store: each condition alone (§2) | `scripts/run_corrca_individual_conditions.py` | `run_individual_conditions.pbs` |
 | Decompose on Placebo, read both, compare, store: subject axis (§2) | `scripts/run_corrca_condition_comparison.py --fit_condition Placebo` | `run_placebo_fit.pbs` |
+| Decompose on every valid Placebo recording, compare on the pairs, store (§2) | `scripts/run_corrca_condition_comparison.py --fit_condition Placebo --fit_cohort all` | `run_placebo_fit_all.pbs` |
 | Decompose on Psilocybin, read both, compare, store: subject axis (§2) | `scripts/run_corrca_condition_comparison.py --fit_condition Psilocybin` | `run_psilocybin_fit.pbs` |
 | SNR / contrast grid on the stored components (§5) | `scripts/run_corrca_snr_grid.py` | the same job, second step |
 | Compare fits across `n_pca`, bands or joins, read-only (§5d) | `scripts/run_corrca_comparison.py` | `run_comparison.pbs` |
@@ -214,6 +215,33 @@ with `corrca_fit_condition` `"Psilocybin"`. Read together, the two runs bound th
 fitted-condition bias: an effect present in both directions is not one condition's
 filters reading the other.
 
+**`corrca_channel_placebo_fit_all`** is the Placebo-fitted run on **every valid Placebo
+recording** (`--fit_condition Placebo --fit_cohort all`, job `run_placebo_fit_all.pbs`).
+The join keeps only participants with both conditions: 12 for ASSR, while 15 Placebo
+recordings pass the exclusions (024, 031 and 036 have no valid Psilocybin recording).
+Here the Placebo block keeps all of them
+(`pool_condition_subjects(..., unpaired=[Placebo])`), so the filters are fitted on 15
+recordings, and the store holds the 3 extra Placebo rows beside the 24 paired ones.
+
+- **The comparison reads the pairs.** The synchrony tables and their paired test, the
+  condition grids (difference row included), the participant figures and the masked
+  readings all read the 12 pairs (`PooledConditionSubjects.paired_rows`), so they are
+  like for like with `corrca_channel_placebo_fit`. The ISC must: a leave-one-out ISC
+  against 14 other recordings in one condition and 11 in the other would favour the
+  first.
+- **The fit reads all of Placebo.** The fit's own ISC and shared patterns, the
+  influence check and the leave-subset-out refits use all 15 Placebo recordings, so the
+  refits leave out subsets of 15 (575 at sizes 1-3, against 298).
+- **Two SNR grids.** The job runs the grid twice. The two-condition pass reads the
+  pairs and writes the usual files: the unpaired rows are dropped, as any participant
+  missing from a condition is. The Placebo-only pass (`--conditions Placebo`) reads
+  all 15, tests the `snr` family only, and writes
+  `assr_snr_grid__corrca_channel_placebo_fit_all__Placebo__*` and `snr_grid_Placebo/`.
+  It is the Placebo SNR on every valid Placebo recording, still in-sample: every
+  recording it reads helped choose the filters.
+- The store adds `corrca_fit_cohort` (`"all"`); the figures go to
+  `JoinedPlaceboFitted_<MusicType>/<spectrum>/corrca_channel_placebo_fit_all*/`.
+
 ## 3. Synchrony per condition
 
 The read-out IVA has no counterpart for. For each condition, using the **same**
@@ -333,6 +361,8 @@ plots/06b-corrca-condition-comparison/IndividualConditions_<MusicType>/
 plots/06b-corrca-condition-comparison/JoinedPlaceboFitted_<MusicType>/
     <broadband|bands>/corrca_channel_placebo_fit/pca_<n>/
         the same as the joins
+    <broadband|bands>/corrca_channel_placebo_fit_all/pca_<n>/
+        the same, compared on the pairs; + snr_grid_Placebo/ (every valid Placebo)
 plots/06b-corrca-condition-comparison/JoinedPsilocybinFitted_<MusicType>/
     <broadband|bands>/corrca_channel_psilocybin_fit/pca_<n>/
         the same as the joins

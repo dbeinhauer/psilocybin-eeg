@@ -374,6 +374,7 @@ def load_joined_condition_wavelets(
     n_times: int | None = None,
     reuse_wavelets: bool = True,
     n_jobs: int = -1,
+    unpaired: Sequence[ConditionVariants] = (),
 ) -> tuple[PooledConditionSubjects, dict[ConditionVariants, "EEGSummarizedAnalyzer"]]:
     """Load each condition's wavelets and stack the participant-matched recordings.
 
@@ -404,6 +405,8 @@ def load_joined_condition_wavelets(
     :param n_times: Keep only the first *n_times* time samples. ``None`` keeps all.
     :param reuse_wavelets: Reuse stored subjects when present.
     :param n_jobs: Parallel jobs for loading/resampling.
+    :param unpaired: Conditions whose participants without a recording of the other
+        condition are kept too (:func:`pool_condition_subjects`).
     :return: Tuple ``(pooled, analyzers)`` where *pooled* is the subject-axis joined
         dataset with its per-subject participant/condition bookkeeping and *analyzers*
         maps each condition to the analyser it was loaded from (for ``info``, montage
@@ -427,6 +430,7 @@ def load_joined_condition_wavelets(
         participants,
         conditions=conditions,
         onsets=onsets,
+        unpaired=unpaired,
     )
     _logger.info(
         f"Pooled {pooled.n_pairs} participant(s) across "

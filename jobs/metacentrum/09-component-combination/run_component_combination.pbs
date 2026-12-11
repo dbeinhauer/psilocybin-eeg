@@ -27,8 +27,10 @@
 # PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
 #   RUNS       [tracks]  which stage-06b runs, any of: tracks (time-axis join),
 #                        separate (subject-axis join), placebo_fit /
-#                        psilocybin_fit (filters fitted on one condition; the
-#                        swap null is then approximate)
+#                        placebo_fit_all / psilocybin_fit (filters fitted on one
+#                        condition; the swap null is then approximate).
+#                        placebo_fit_all's filters saw every valid Placebo
+#                        recording; it is read on the pairs like the others.
 #   N_PCA      [5]       the component count of the stores read
 #   BAND       []        empty = broadband store; or a band token, e.g. 30-50hz
 #   LAMBDAS    [0]       score = mean(Placebo - Psilocybin) + λ mean(Placebo)

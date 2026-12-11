@@ -329,6 +329,16 @@ CORRCA_FITS = {
         IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG_ROI,
         IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG_NON_ROI,
     ),
+    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL: (
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL_ROI,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL_NON_ROI,
+    ),
+    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG: (
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG_ROI,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG_NON_ROI,
+    ),
     IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT: (
         IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT,
         IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_ROI,
@@ -350,6 +360,9 @@ CORRCA_LOG_OF = {
         IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS_LOG
     ),
     IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT: IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_LOG,
+    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL: (
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG
+    ),
     IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT: (
         IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT_LOG
     ),
@@ -361,6 +374,11 @@ CORRCA_SEPARATE_FIT_RUNS = {
     None: IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE,
     ConditionVariants.PLACEBO: IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT,
     ConditionVariants.PSILOCYBIN: IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT,
+}
+#: The same runs fitted on every valid recording of the condition (``--fit_cohort
+#: all``), its participants without a recording of the other condition included.
+CORRCA_ALL_VALID_FIT_RUNS = {
+    ConditionVariants.PLACEBO: IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL,
 }
 #: Every variant fitted on ``log10`` power, whose readers must take the log too.
 CORRCA_LOG_VARIANTS = frozenset(
@@ -496,7 +514,8 @@ CORRCA_FIT_CONDITION_LABELS = {
 #: Every variant of those runs (each fit and its log twin) -> its plot label.
 CORRCA_CONDITION_FIT_LABEL_OF = {
     variant: CORRCA_FIT_CONDITION_LABELS[condition]
-    for condition, full in CORRCA_SEPARATE_FIT_RUNS.items()
+    for runs in (CORRCA_SEPARATE_FIT_RUNS, CORRCA_ALL_VALID_FIT_RUNS)
+    for condition, full in runs.items()
     if condition is not None
     for variant in (*CORRCA_FITS[full], *CORRCA_FITS[CORRCA_LOG_OF[full]])
 }

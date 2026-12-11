@@ -428,31 +428,45 @@ def plot_pick_comparison(
     title: str,
     save_path: Optional[Path] = None,
 ):
-    """Every pick of one test cell side by side: its Placebo response, its
-    Placebo − Psilocybin and its selection-aware p.
+    """Every pick of one test cell side by side, per test: its Placebo response with
+    the selection-aware p of Placebo > 0, then its Placebo − Psilocybin with that of
+    Placebo > Psilocybin.
 
     Filled markers are in-sample; open ones the leave-one-out reads (each participant
     through the pick made without them), when the table has them.
 
     :param table: One row per pick with ``label``, ``criterion``, ``kind``,
-        ``placebo40``, ``separation40``, ``p_joint`` and optionally
+        ``placebo40``, ``separation40``, ``p_joint`` and optionally ``p_joint_snr``,
         ``loo_placebo40`` and ``loo_separation40``.
     """
     rows = table.reset_index(drop=True)
     y = np.arange(len(rows))[::-1]
     fig, axes = plt.subplots(
         1,
-        3,
-        figsize=(14.0, 1.2 + 0.42 * len(rows)),
+        4,
+        figsize=(18.0, 1.2 + 0.42 * len(rows)),
         layout="constrained",
         sharey=True,
-        gridspec_kw={"width_ratios": [1, 1, 0.8]},
+        gridspec_kw={"width_ratios": [1, 0.7, 1, 0.7]},
     )
     panels = (
-        ("placebo40", "loo_placebo40", "mean Placebo 40 Hz (pre-stimulus SD)"),
-        ("separation40", "loo_separation40", "mean Placebo − Psilocybin, 40 Hz"),
+        (
+            "placebo40",
+            "loo_placebo40",
+            "mean Placebo 40 Hz (pre-stimulus SD)",
+            "p_joint_snr",
+            "−log10 selection-aware p (Placebo > 0)",
+        ),
+        (
+            "separation40",
+            "loo_separation40",
+            "mean Placebo − Psilocybin, 40 Hz",
+            "p_joint",
+            "−log10 selection-aware p (Pl > Ps)",
+        ),
     )
-    for ax, (column, loo_column, xlabel) in zip(axes, panels):
+    for k, (column, loo_column, xlabel, p_column, p_label) in enumerate(panels):
+        ax, right = axes[2 * k], axes[2 * k + 1]
         for yi, (_, row) in zip(y, rows.iterrows()):
             color = _CRITERION_COLORS.get(row["criterion"], "0.3")
             marker = _KIND_MARKERS.get(row["kind"], "o")
@@ -472,25 +486,8 @@ def plot_pick_comparison(
         ax.axvline(0.0, color="0.5", lw=0.8)
         ax.set_xlabel(xlabel)
         ax.grid(axis="y", color="0.92")
-    p = rows["p_joint"].to_numpy(dtype=float)
-    right = axes[2]
-    finite = np.isfinite(p)
-    right.barh(
-        y[finite],
-        -np.log10(p[finite]),
-        color=[_CRITERION_COLORS.get(c, "0.3") for c in rows["criterion"][finite]],
-        height=0.6,
-    )
-    for yi, value in zip(y[finite], p[finite]):
-        right.annotate(
-            f"{value:.4f}",
-            (-np.log10(value), yi),
-            xytext=(4, -3),
-            textcoords="offset points",
-            fontsize=8,
-        )
-    right.axvline(-np.log10(alpha), color="0.3", lw=0.9, ls="--")
-    right.set_xlabel("−log10 selection-aware p (Pl > Ps, 40 Hz)")
+        _p_bars(right, rows, y, p_column, alpha)
+        right.set_xlabel(p_label)
     axes[0].set_yticks(y, rows["label"])
     handles = [
         plt.Line2D([], [], color=c, marker="o", ls="", label=f"picked on {k}")
@@ -508,6 +505,32 @@ def plot_pick_comparison(
     fig.suptitle(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig
+
+
+def _p_bars(
+    ax: plt.Axes, rows: pd.DataFrame, y: np.ndarray, column: str, alpha: float
+) -> None:
+    """−log10 of *column* per row, coloured by criterion; empty if it is absent."""
+    if column not in rows:
+        ax.text(0.5, 0.5, "not run", transform=ax.transAxes, ha="center", color="0.5")
+        return
+    p = rows[column].to_numpy(dtype=float)
+    finite = np.isfinite(p)
+    ax.barh(
+        y[finite],
+        -np.log10(p[finite]),
+        color=[_CRITERION_COLORS.get(c, "0.3") for c in rows["criterion"][finite]],
+        height=0.6,
+    )
+    for yi, value in zip(y[finite], p[finite]):
+        ax.annotate(
+            f"{value:.4f}",
+            (-np.log10(value), yi),
+            xytext=(4, -3),
+            textcoords="offset points",
+            fontsize=8,
+        )
+    ax.axvline(-np.log10(alpha), color="0.3", lw=0.9, ls="--")
 
 
 def plot_null_grid(

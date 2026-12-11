@@ -134,8 +134,11 @@ The tested value is the per-participant `snr40` value of the same mix:
   smearing, the start of the window mixes with the baseline; `--baseline=-0.3:-0.05`
   and a 0.2–0.5 s window limit that.
 - **Label-dependent fits.** The null is exact for the label-blind stores (`tracks`,
-  `separate`). `placebo_fit` and `psilocybin_fit` saw the labels when they were
-  fitted, so for them it is approximate, and Placebo is favoured by construction.
+  `separate`). `placebo_fit`, `placebo_fit_all` and `psilocybin_fit` saw the labels
+  when they were fitted, so for them it is approximate, and the fitted condition is
+  favoured by construction. `placebo_fit_all`'s filters were fitted on every valid
+  Placebo recording (15, the 3 without a Psilocybin pair included); stage 09 reads
+  it, like every store, on the participants with both conditions.
 - **Search space.** Only directions CorrCA found reliable across participants are
   searched, and per-trial baselines remove tonic differences. Both are by design.
 
@@ -315,6 +318,123 @@ direction in `[−1, 1]^K`). That gives 12 picks per test cell.
   and the best `--search_refine` are refined by Nelder–Mead. Its result never scores
   below the binary pick.
 
+### The tests: Placebo SNR and Placebo > Psilocybin at 40 Hz, for every pick
+
+Every pick, whatever it was picked on, gets both tests (`--nulls`, both by default),
+per 40 Hz selection and window, one-sided.
+
+| | SNR (`snr`) | separation (`separation`) |
+|---|---|---|
+| question | does the pick capture a Placebo 40 Hz response? | does it separate Placebo from Psilocybin? |
+| statistic | one-sample t of the Placebo value (`placebo40_t`) | paired t of Pl − Ps (`t40`) |
+| relabelling | negate some participants' Placebo; Psilocybin kept | swap some participants' conditions |
+| p | `p_joint_snr` | `p_joint` |
+| figure | `null_distributions_snr.png` | `null_distributions.png` |
+
+- **Why a sign flip for SNR.** With no stimulus-locked response, a participant's
+  Placebo contrast (window minus baseline) is as likely negative as positive; the
+  baseline SD it is divided by does not change sign. Negating a participant's Placebo
+  is the one-sample analogue of swapping their conditions. Psilocybin is left as it
+  is, so a procedure that also reads Psilocybin (the separation criterion) is redone
+  on the real Psilocybin data.
+- **Joint null.** Under each null, for every relabelling (all 4,096 at P = 12), every
+  procedure is redone (continuous searches included), and the new pick's t is read
+  under the same relabelling. The p is the share of relabellings that reach the
+  observed t, so every pick pays for its own selection. This matters most for SNR:
+  a mix picked for the largest Placebo value has an inflated in-sample
+  `placebo40_t` even in noise, and `placebo40_wilcoxon_p` ignores that.
+- **Orientation.** A 40 Hz criterion sets the pick's sign. An energy does not, so an
+  energy pick is oriented by its pooled 40 Hz response (Placebo + Psilocybin), as
+  relabelled: a swap leaves it unchanged, a sign flip may not.
+- **Picking on Placebo alone favours Pl > Ps.** A mix chosen for a high Placebo value
+  also tends to show Placebo > Psilocybin by chance. The separation null corrects
+  this: a relabelling changes which recording counts as Placebo, and the pick is
+  redone on it.
+- **Leave one out:** each participant's 40 Hz Placebo value and Pl − Ps through the
+  pick made without them (an energy pick oriented by the others' pooled response),
+  with one-sided Wilcoxons (`loo_placebo40_wilcoxon_p`, `loo_wilcoxon_p`). This shows
+  how much of each pick's advantage is fitted to the sample.
+
+### How to read it
+
+- **An in-sample ceiling, not a test.** The weights are chosen and scored on the same
+  participants, with K free parameters on 12 participants. The gap between a diamond
+  and the binary pick of its objective is an upper bound on what the binary
+  restriction costs, and most of it may be fitted noise.
+- **Leave one out** (with the null on). The weights are optimised without each
+  participant, then that participant's objective value (Pl − Ps, or Pl) is read
+  through them. The binary pick goes through the same procedure. `loo_mean` against
+  `binary_loo_mean` shows whether the continuous gain survives out of sample. The
+  Wilcoxons test Pl − Ps in the stage's direction, and the Placebo value for > 0.
+- **The two optima together.** If the `separation` and `snr` diamonds sit close, the
+  direction that separates the conditions is the one carrying the ASSR. If they sit
+  apart, the separating direction is not where the response is strongest.
+- **`cosine_to_binary`**: the cosine between the continuous weights and the best binary
+  mix's direction. Near 1, the binary mix was already close to the optimum direction.
+- **Selection on 40 Hz.** The ceiling optimises the tested 40 Hz quantity directly. It
+  describes what the components allow; it is not a replacement for the `tf_energy`
+  pick and its joint p.
+
+### Outputs
+
+    results/<experiment>/component_combination_continuous__<variant>__<band>__pca<N>.csv
+        # per selection x window x objective: the weights (w_CC k), members, score
+        # (the objective's value), separation, Placebo / Psilocybin means, in-sample
+        # Wilcoxon; the best binary mix of the objective, its score, the gain and
+        # cosine; held-out means and Wilcoxons of both
+    .../<selection>/<window>/
+        mix_landscape.png (snr40) or mix_landscape_snr40.png (tf_energy)
+            # the two continuous optima as diamonds
+        continuous__{separation,snr}__{mix_membership,
+            trial_course_by_{source,participant}, mixed_{filter,pattern}_topomap,
+            condition_mean_tf_maps{,_onset}}.png
+            # each continuous optimum beside the best binary mix of its objective
+
+## Comparing every pick (`run_pick_comparison.py`)
+
+The aim: find the weighting of the CorrCA components that best captures the Placebo
+40 Hz response. A clear Placebo − Psilocybin difference is a welcome extra. The script
+makes every kind of pick from one store and tests them all the same way, so they can
+be compared directly. Job: `run_pick_comparison.pbs`; notebook:
+`pick_comparison.ipynb`.
+
+### The procedures
+
+Each pick is one weighting `c` of the K normalised filters, made by one procedure:
+
+| | `separation` (Placebo − Psilocybin) | `snr` (Placebo alone) |
+|---|---|---|
+| **`40hz`** (per 40 Hz selection and window) | max mean(Pl − Ps) of the 40 Hz value | max mean(Pl) of the 40 Hz value |
+| **`onset`** (per window) | max energy of the paired t map | max energy of the one-sample Placebo t map |
+| **`whole`** (once) | the same, on the whole recording's binned map | the same |
+
+Each is made two ways: **binary** (the best sign vector) and **continuous** (the best
+direction in `[−1, 1]^K`). That gives 12 picks per test cell.
+
+- **The 40 Hz value** is the stage's tested quantity: the median over trials of the
+  stimulus-window mean (`TrialStatistics`, exact for any `c`).
+- **Onset maps are trial means.** Each trial is baseline-normalised as before (own
+  baseline mean, baseline SD pooled over the recording's trials), but the map is the
+  *mean* over trials, not the median of `tf_energy`. With the mean, any weighting's map
+  is exact from two statistics per recording: the trial mean of each baseline-subtracted
+  component sample, and the baseline covariance per frequency (`MapStatistics`). So a
+  map costs about a millisecond, and the continuous search and its null become
+  affordable. The binary mixes are scored on the same mean maps, so binary and
+  continuous compare on one scale. They are *not* the median maps of the `tf_energy`
+  criterion above, whose results stay as they are.
+- **The SNR energy** is the mean, over the map's pixels, of the squared moderated
+  one-sample t of the Placebo map against 0 (no change from the trial's own baseline).
+  Like the separation energy it weighs every frequency row equally and is unsigned, so
+  an induced decrease counts as response too.
+- **On the whole recording** the maps are time-z-scored and binned (`--whole_bin_s`,
+  0.2 s in the job). With no baseline, a pixel's one-sample t measures a deviation from
+  the recording's mean that is consistent across participants at that moment of the
+  shared timeline: stimulus-locked power changes, found without the onsets.
+- **The continuous search** is one fixed procedure: the binary mixes plus
+  `--search_random` random directions (the same in every relabelling) are screened,
+  and the best `--search_refine` are refined by Nelder–Mead. Its result never scores
+  below the binary pick.
+
 ### The test: Placebo > Psilocybin at 40 Hz, for every pick
 
 - **Statistic:** the one-sided paired t of the pick's 40 Hz Pl − Ps, per 40 Hz
@@ -337,13 +457,14 @@ direction in `[−1, 1]^K`). That gives 12 picks per test cell.
 
 ### How to read it
 
-- **`pick_comparison.png`**, per test cell. For each pick:
-  - its mean Placebo 40 Hz value and its Pl − Ps, in sample (filled) and held out
-    (open);
-  - its `p_joint`.
+- **`pick_comparison.png`**, per test cell. For each pick, two pairs of panels:
+  - its mean Placebo 40 Hz value, in sample (filled) and held out (open), and its
+    `p_joint_snr`;
+  - its Pl − Ps, the same way, and its `p_joint`.
 
-  The goal is the pick with the highest *held-out* Placebo value. Among similar ones,
-  prefer the one whose Pl − Ps holds out and has a small `p_joint`.
+  The goal is the pick with the highest *held-out* Placebo value and a small
+  `p_joint_snr`. Among similar ones, prefer the one whose Pl − Ps holds out and has a
+  small `p_joint`.
 - **`landscape_40hz.png`**: every binary mix on the 40 Hz axes with every pick
   (stars: binary picks; diamonds: continuous). **`landscape_energy_{onset,whole}.png`**:
   the same on the two energies. When the SNR and separation picks sit close, the
@@ -361,9 +482,11 @@ direction in `[−1, 1]^K`). That gives 12 picks per test cell.
 Per relabelling, one core takes about 70 s at K = 5 with one window and two 40 Hz
 selections. About 60 s of that is the two continuous whole-recording searches, about
 10 s the onset ones, and about 1 s the 40 Hz ones; the binary picks are nearly free.
-All 4,096 relabellings take about 80 core-hours, roughly 3 h on the job's 32 workers.
-`--spaces 40hz onset` brings it to about 12 s per relabelling, and `--n_permutations`
-draws a Monte Carlo subset instead.
+All 4,096 relabellings take about 80 core-hours **per null**, so both nulls double
+it. `--spaces 40hz onset` brings it to about 12 s per relabelling, `--nulls snr` runs
+one test only, and `--n_permutations` draws a Monte Carlo subset instead. On the job's
+8 cores, the per-space jobs fit 4 h with all relabellings for `40hz`, 2,000 for
+`onset` and 500 for `whole`.
 
 Each space can run as its own job (`--spaces whole`): when `--spaces` is not all
 three, the outputs carry a `__<spaces>` suffix and a `<spaces>/` plot level, so the
@@ -376,14 +499,15 @@ tables have the same columns and can simply be concatenated.
     results/<experiment>/pick_comparison__<variant>__<band>__pca<N>[__<spaces>].csv
         # per selection x window x procedure: the weights (w_CC k), members, the
         # criterion's value; 40 Hz Placebo (mean, t, Wilcoxon), Psilocybin, Pl − Ps,
-        # t40, in-sample Wilcoxon, p_joint; both energies on the onset and the whole
+        # t40, in-sample Wilcoxon, p_joint, p_joint_snr; both energies on the onset and the whole
         # map; the held-out Placebo and Pl − Ps with their Wilcoxons;
         # cosine_to_binary
-    ...npz  # the relabellings, every procedure's pick under each, the tested t
-            # nulls, the leave-one-out picks and held-out differences
+    ...npz  # the relabellings, every procedure's pick under each null
+            # (picks__<null>), the tested t nulls (t_null__*, t_null_snr__*), the
+            # leave-one-out picks and held-out differences
     plots/09-component-combination/<Join>_<Music>/<spectrum>/<variant>/pca_<N>/
         [<baseline>/]pick_comparison/[<spaces>/]<selection>/<window>/
-            pick_comparison, null_distributions, landscape_40hz,
+            pick_comparison, null_distributions{,_snr}, landscape_40hz,
             landscape_energy_{onset,whole}, <space>__t_maps_{separation,snr},
             <space>__{mix_membership, trial_course_by_{source,participant},
             mixed_{filter,pattern}_topomap, condition_mean_tf_maps{,_onset}}.png

@@ -17,7 +17,10 @@ Two experiments, both live:
   (`stimulus_alignment.py`, `marker_shift.py`).
 
 Analysis stages 00-07 are complete. Stage 06b (`06b-corrca-condition-comparison`) is
-the CorrCA counterpart of stage 06, on the same joins and figures. Stage 08 (`src/models/`, a contrastive synchrony
+the CorrCA counterpart of stage 06, on the same joins and figures. Its
+`corrca_channel_placebo_fit_all` run (`--fit_cohort all`, `run_placebo_fit_all.pbs`)
+fits on every valid Placebo recording, unpaired ones included, compares the
+conditions on the pairs only, and adds a Placebo-only SNR grid on all of them. Stage 08 (`src/models/`, a contrastive synchrony
 model trained on the music wavelet power) opens the ML phase; it is a baseline meant to
 be iterated through its config, `config/models/contrastive_synchrony.yaml`. ASSR is its
 held-out validation set and is never trained on. Stage 09
@@ -36,7 +39,8 @@ statistics) and mark them beside the binary picks (`--no_continuous` skips them)
 `scripts/run_pick_comparison.py` (`run_pick_comparison.pbs`, `src/analysis/pick_comparison.py`)
 compares every pick on one footing: picked on the 40 Hz value, the trial-mean onset TF
 map or the whole-recording map, by Placebo SNR or Pl − Ps, binary or continuous, each
-tested at 40 Hz with the procedure redone under every relabelling (parallel workers).
+tested at 40 Hz for Placebo > 0 (Placebo sign flips) and Pl > Ps (condition swaps),
+with the procedure redone under every relabelling of each null (parallel workers).
 
 ## Environment
 

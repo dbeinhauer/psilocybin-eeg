@@ -562,7 +562,24 @@ class PooledConditionSubjects:
     @property
     def n_pairs(self) -> int:
         """Number of participants contributing every condition."""
-        return len(set(self.participants))
+        per_condition = [
+            {p for p, c in zip(self.participants, self.subject_conditions) if c is cond}
+            for cond in self.conditions
+        ]
+        return len(set.intersection(*per_condition)) if per_condition else 0
+
+    @property
+    def paired_rows(self) -> np.ndarray:
+        """Subject indices of the participants contributing every condition, in
+        subject order: every row unless the pooling kept unpaired ones."""
+        per_condition = [
+            {p for p, c in zip(self.participants, self.subject_conditions) if c is cond}
+            for cond in self.conditions
+        ]
+        paired = set.intersection(*per_condition) if per_condition else set()
+        return np.asarray(
+            [i for i, p in enumerate(self.participants) if p in paired], dtype=int
+        )
 
     @property
     def subject_labels(self) -> tuple[str, ...]:
@@ -755,6 +772,7 @@ def pool_condition_subjects(
     conditions: Sequence[ConditionVariants] = REAL_CONDITIONS,
     onsets: Optional[Mapping[ConditionVariants, Optional[np.ndarray]]] = None,
     label: Optional[str] = None,
+    unpaired: Sequence[ConditionVariants] = (),
 ) -> PooledConditionSubjects:
     """Match participants across conditions and stack them on the subject axis.
 
@@ -795,6 +813,10 @@ def pool_condition_subjects(
         :meth:`PooledConditionSubjects.condition_onsets`.
     :param label: Label for the pooled dataset. Defaults to the canonical
         ``JoinedSeparate_<MusicType>`` when the inputs share that suffix.
+    :param unpaired: Conditions that keep **every** participant, sorted by label,
+        the ones missing from another condition included; the others keep the
+        matched ones. Such a pooling is no longer matched row for row: read the
+        pairs through :attr:`PooledConditionSubjects.paired_rows`.
     :return: The pooled dataset plus the per-subject participant/condition bookkeeping
         needed to split it back apart.
     :raises ValueError: If a condition is missing from *tracks* or *participants*, the
@@ -844,10 +866,13 @@ def pool_condition_subjects(
             participant: index
             for index, participant in enumerate(participants[condition])
         }
-        rows = [label_to_index[participant] for participant in matched]
+        kept = (
+            sorted(participants[condition]) if condition in unpaired else list(matched)
+        )
+        rows = [label_to_index[participant] for participant in kept]
         blocks.append(tracks[condition].data[rows])
-        subject_participants.extend(matched)
-        subject_condition_list.extend([condition] * len(matched))
+        subject_participants.extend(kept)
+        subject_condition_list.extend([condition] * len(kept))
 
     pooled = np.concatenate(blocks, axis=0)
     resolved_label = label if label is not None else _joined_label(tracks, conditions)
@@ -862,7 +887,7 @@ def pool_condition_subjects(
         metadata={
             **reference.metadata,
             "pooled_conditions": [c.value for c in conditions],
-            "pooled_participants": list(matched),
+            "pooled_participants": sorted(set(subject_participants)),
             "pooled_subject_conditions": [c.value for c in subject_condition_list],
         },
     )

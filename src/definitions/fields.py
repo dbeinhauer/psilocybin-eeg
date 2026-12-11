@@ -275,6 +275,10 @@ class IvaVariants(Enum):
       join whose rows it carries.
     * :attr:`CORRCA_CHANNEL_PSILOCYBIN_FIT` (+ the same five) — the same with the
       filters fitted on the Psilocybin recordings alone.
+    * :attr:`CORRCA_CHANNEL_PLACEBO_FIT_ALL` (+ the same five) — the Placebo fit on
+      **every valid Placebo recording**, its participants without a Psilocybin
+      recording included. The store holds those extra Placebo rows beside the paired
+      ones; the condition comparison reads the pairs only.
     """
 
     CHANNEL = "iva_channel"
@@ -320,6 +324,14 @@ class IvaVariants(Enum):
     CORRCA_CHANNEL_PLACEBO_FIT_LOG = "corrca_channel_placebo_fit_log"
     CORRCA_CHANNEL_PLACEBO_FIT_LOG_ROI = "corrca_channel_placebo_fit_log_roi"
     CORRCA_CHANNEL_PLACEBO_FIT_LOG_NON_ROI = "corrca_channel_placebo_fit_log_non_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL = "corrca_channel_placebo_fit_all"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_ROI = "corrca_channel_placebo_fit_all_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_NON_ROI = "corrca_channel_placebo_fit_all_non_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG = "corrca_channel_placebo_fit_all_log"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG_ROI = "corrca_channel_placebo_fit_all_log_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG_NON_ROI = (
+        "corrca_channel_placebo_fit_all_log_non_roi"
+    )
     CORRCA_CHANNEL_PSILOCYBIN_FIT = "corrca_channel_psilocybin_fit"
     CORRCA_CHANNEL_PSILOCYBIN_FIT_ROI = "corrca_channel_psilocybin_fit_roi"
     CORRCA_CHANNEL_PSILOCYBIN_FIT_NON_ROI = "corrca_channel_psilocybin_fit_non_roi"

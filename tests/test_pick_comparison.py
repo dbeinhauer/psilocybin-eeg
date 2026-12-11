@@ -116,3 +116,62 @@ def test_held_out_never_uses_the_held_out_participant():
     values_ps = psilocybin.values(picks[:1])[:, 0]
     np.testing.assert_allclose(separation, values_pl - values_ps)
     np.testing.assert_allclose(pl, values_pl)
+
+
+def test_the_snr_relabelling_negates_placebo_only():
+    rng = np.random.default_rng(5)
+    placebo = rng.normal(size=(P, 3, F, 6)) + 0.5
+    psilocybin = rng.normal(size=(P, 3, F, 6))
+    flips = np.zeros(P, dtype=bool)
+    flips[[0, 3]] = True
+    negated = placebo.copy()
+    negated[flips] *= -1
+    for criterion in pc.CRITERIA:
+        np.testing.assert_allclose(
+            pc.map_energy(placebo, psilocybin, criterion, flips, "snr"),
+            pc.map_energy(negated, psilocybin, criterion),
+        )
+
+
+def test_the_snr_test_reads_the_placebo_one_sample_t():
+    data = _data(6, shift=np.array([0.7, 0.0, 0.0]))
+    placebo, psilocybin = data.values[("40Hz", "w")]
+    flips = cc.swap_patterns(P)
+    weights = np.array([1.0, 0.0, 0.0])
+    t, _ = pc.tested_t(
+        np.tile(weights, (len(flips), 1)),
+        flips,
+        placebo,
+        psilocybin,
+        orient=False,
+        null="snr",
+    )
+    pl = placebo.values(weights)[:, 0]
+    assert np.isclose(t[0], cc.t_from_sums(pl.sum(), (pl**2).sum(), P))
+    everyone = np.flatnonzero(flips.all(axis=1))[0]
+    assert np.isclose(t[everyone], -t[0])
+
+
+@pytest.mark.parametrize("kind", pc.KINDS)
+def test_the_snr_null_redoes_the_selection(kind):
+    """With no response anywhere, the picked mix's Placebo t is inflated in sample,
+    and the null that redoes the pick does not call it significant."""
+    data = _data(7, shift=np.zeros(K))
+    procedure = pc.Procedure("40hz", "snr", kind, ("40Hz", "w"))
+    flips = cc.swap_patterns(P)[::4]  # 64 relabellings keep the test quick
+    picks = np.stack([pc.pick(procedure, data, f, "snr")[0] for f in flips])
+    t, _ = pc.tested_t(
+        picks, flips, *data.values[("40Hz", "w")], orient=False, null="snr"
+    )
+    assert t[0] > 0 and pc.joint_p(t) > 0.05
+
+
+def test_a_planted_placebo_response_passes_the_snr_null():
+    data = _data(8, shift=np.array([0.8, -0.4, 0.0]))
+    procedure = pc.Procedure("40hz", "snr", "binary", ("40Hz", "w"))
+    flips = cc.swap_patterns(P)
+    picks = np.stack([pc.pick(procedure, data, f, "snr")[0] for f in flips])
+    t, _ = pc.tested_t(
+        picks, flips, *data.values[("40Hz", "w")], orient=False, null="snr"
+    )
+    assert pc.joint_p(t) < 0.05

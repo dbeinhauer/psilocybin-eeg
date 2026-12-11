@@ -28,7 +28,9 @@
 # PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
 #   RUNS              [tracks]  stage-06b runs, any of: tracks (time-axis join),
 #                               separate (subject-axis join), placebo_fit /
-#                               psilocybin_fit (the swap null is then approximate)
+#                               placebo_fit_all / psilocybin_fit (the swap null is
+#                               then approximate; placebo_fit_all is read on the
+#                               pairs, its filters fitted on every valid Placebo)
 #   N_PCA             [5]       the component count of the stores read
 #   BAND              []        empty = broadband store; or a band token, e.g. 30-50hz
 #   BIN               [0.1]     seconds per time bin of the whole-recording map

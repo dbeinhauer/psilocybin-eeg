@@ -14,13 +14,19 @@ and which best separates Placebo from Psilocybin? Each pick is made by one proce
 * **kind** — ``binary`` (the enumerated sign vectors) or ``continuous`` (any direction
   ``c ∈ [−1, 1]^K``, screened and refined).
 
-Every pick is tested on the same quantity, the one-sided paired t of its 40 Hz
-Placebo − Psilocybin (each ``--halfwidths`` selection, each window), an energy pick
-first oriented by its pooled 40 Hz response. The null redoes the whole procedure under
-every condition relabelling (all ``2^P``, or ``--n_permutations`` drawn), the
-continuous searches included, so each ``p_joint`` pays for its own selection. The
-leave-one-out read (``--no_loo`` skips it) gives each participant's 40 Hz Placebo value
-and Pl − Ps through the pick made without them.
+Every pick is tested twice at 40 Hz (each ``--halfwidths`` selection, each window),
+one-sided, an energy pick first oriented by its pooled 40 Hz response (``--nulls``):
+
+* ``separation`` — the paired t of Placebo − Psilocybin against condition swaps
+  (``p_joint``);
+* ``snr`` — the one-sample t of the Placebo value against per-participant sign flips
+  of Placebo, Psilocybin kept (``p_joint_snr``): does the pick capture a Placebo
+  response beyond what its selection finds in noise?
+
+Each null redoes the whole procedure under every relabelling (all ``2^P``, or
+``--n_permutations`` drawn), the continuous searches included, so each p pays for its
+own selection. The leave-one-out read (``--no_loo`` skips it) gives each participant's
+40 Hz Placebo value and Pl − Ps through the pick made without them.
 
 The statistics are read once: the K filters' 40 Hz trials (one cache pass) and their
 projections at every cache bin (a second pass), from which any weighting's value and
@@ -30,14 +36,14 @@ Outputs::
 
     results/<experiment>/pick_comparison__<variant>__<spectrum>__pca<N>[__<spaces>].csv
         # per test cell x procedure: the pick (weights, members), its criterion,
-        # 40 Hz Placebo / Pl − Ps / t / Wilcoxons, p_joint, both energies on the
+        # 40 Hz Placebo / Pl − Ps / t / Wilcoxons, p_joint, p_joint_snr, both energies on the
         # window's onset map and on the whole map, the held-out reads
     results/<experiment>/pick_comparison__<variant>__<spectrum>__pca<N>[__<spaces>].npz
         # the relabellings, every procedure's pick under each, the tested t nulls,
         # the leave-one-out picks
     plots/09-component-combination/<Join>_<Music>/<spectrum>/<variant>/pca_<N>/
         [<baseline>/]pick_comparison/[<spaces>/]<selection>/<window>/
-            pick_comparison.png, null_distributions.png, landscape_40hz.png,
+            pick_comparison.png, null_distributions{,_snr}.png, landscape_40hz.png,
             landscape_energy_onset.png, landscape_energy_whole.png,
             <space>__t_maps_{separation,snr}.png, and per space the drawn picks:
             <space>__{mix_membership, trial_course_by_{source,participant},
@@ -112,6 +118,15 @@ from src.visualization import component_combination_plots as ccp  # noqa: E402
 _logger = logging.getLogger(__name__)
 
 SUBDIR = "pick_comparison"
+
+#: Each null's p column, its t-null arrays in the npz, and its null figure's stem.
+_P_COLUMNS = {"separation": "p_joint", "snr": "p_joint_snr"}
+_NULL_ARRAY = {"separation": "t_null", "snr": "t_null_snr"}
+_NULL_FIGURE = {"separation": "null_distributions", "snr": "null_distributions_snr"}
+_NULL_XLABEL = {
+    "separation": "paired t, Pl − Ps",
+    "snr": "one-sample t, Placebo",
+}
 
 #: Set before the worker processes fork, which inherit it.
 _WORK: dict = {}
@@ -207,6 +222,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     test.add_argument("--baseline", type=_baseline_interval, default=None)
     test.add_argument("--alpha", type=float, default=0.05)
+    test.add_argument(
+        "--nulls",
+        nargs="+",
+        default=list(pc.NULLS),
+        choices=list(pc.NULLS),
+        help="separation: Pl > Ps against condition swaps (p_joint); snr: Placebo > 0 "
+        "against Placebo sign flips (p_joint_snr). Each costs one full pass.",
+    )
     test.add_argument("--no_null", action="store_true", help="Only the observed picks.")
     test.add_argument("--no_loo", action="store_true")
     test.add_argument(
@@ -332,14 +355,15 @@ def _init_worker() -> None:
 
 
 def _pick_rows(rows: list[int]) -> tuple[list[int], np.ndarray, np.ndarray]:
-    """Every procedure's pick under the relabellings *rows*."""
+    """Every procedure's pick under the relabellings *rows* of the current null."""
     data, procedures, flips = _WORK["data"], _WORK["procedures"], _WORK["flips"]
+    null = _WORK["null"]
     n_components = data.sign_vectors.shape[1]
     picks = np.empty((len(rows), len(procedures), n_components))
     scores = np.empty((len(rows), len(procedures)))
     for i, row in enumerate(rows):
         for j, procedure in enumerate(procedures):
-            picks[i, j], scores[i, j] = pc.pick(procedure, data, flips[row])
+            picks[i, j], scores[i, j] = pc.pick(procedure, data, flips[row], null)
     return rows, picks, scores
 
 
@@ -453,17 +477,25 @@ def run_store(
         flips = cc.swap_patterns(
             n_participants, None if exact else args.n_permutations, rng
         )
+    # Row 0 of either null is the observed data, so its picks are the observed ones.
+    nulls = ["separation"] if args.no_null else list(args.nulls)
     _WORK.update(data=data, procedures=procedures, flips=flips)
     n_relabellings = len(flips)
-    picks = np.empty((n_relabellings, len(procedures), n_components))
-    scores = np.empty((n_relabellings, len(procedures)))
-    _logger.info(
-        f"picking under {n_relabellings} relabelling(s) on {args.n_jobs} process(es)"
-    )
-    for rows, block, block_scores in _map_rows(
-        _pick_rows, n_relabellings, args.n_jobs, "relabellings"
-    ):
-        picks[rows], scores[rows] = block, block_scores
+    null_picks: dict[str, np.ndarray] = {}
+    for null in nulls:
+        _WORK["null"] = null
+        picks = np.empty((n_relabellings, len(procedures), n_components))
+        scores = np.empty((n_relabellings, len(procedures)))
+        _logger.info(
+            f"{null} null: picking under {n_relabellings} relabelling(s) on "
+            f"{args.n_jobs} process(es)"
+        )
+        for rows, block, block_scores in _map_rows(
+            _pick_rows, n_relabellings, args.n_jobs, f"{null} relabellings"
+        ):
+            picks[rows], scores[rows] = block, block_scores
+        null_picks[null] = picks
+    observed = picks[0]
     loo = None
     if not args.no_loo and n_participants >= 3:
         loo = np.empty((n_participants, len(procedures), n_components))
@@ -489,16 +521,20 @@ def run_store(
             cell_rows = []
             for j in applicable:
                 proc = procedures[j]
-                t_null, orientation = pc.tested_t(
-                    picks[:, j],
-                    flips,
-                    placebo_stats,
-                    psilocybin_stats,
-                    orient=not proc.signed,
-                )
-                weights = orientation[0] * picks[0, j]
+                t_nulls, orientation = {}, None
+                for null in nulls:
+                    t_nulls[null], orientation = pc.tested_t(
+                        null_picks[null][:, j],
+                        flips,
+                        placebo_stats,
+                        psilocybin_stats,
+                        orient=not proc.signed,
+                        null=null,
+                    )
+                weights = orientation[0] * observed[j]
                 pl = placebo_stats.values(weights)[:, 0]
                 ps = psilocybin_stats.values(weights)[:, 0]
+                d = pl - ps
                 separation_test = at.paired_test(pl - ps, "greater")
                 placebo_test = at.paired_test(pl, "greater")
                 row = {
@@ -520,10 +556,15 @@ def run_store(
                     "placebo40_wilcoxon_p": placebo_test["p"],
                     "psilocybin40": ps.mean(),
                     "separation40": (pl - ps).mean(),
-                    "t40": t_null[0],
+                    "t40": float(cc.t_from_sums(d.sum(), (d**2).sum(), n_participants)),
                     "wilcoxon_p_in_sample": separation_test["p"],
                     "same_sign": separation_test["same sign"],
-                    "p_joint": pc.joint_p(t_null) if n_relabellings > 1 else np.nan,
+                    **{
+                        column: pc.joint_p(t_nulls[null])
+                        if null in t_nulls and n_relabellings > 1
+                        else np.nan
+                        for null, column in _P_COLUMNS.items()
+                    },
                     "n_relabellings": n_relabellings,
                     "n_participants": n_participants,
                 }
@@ -554,13 +595,16 @@ def run_store(
                     arrays[f"loo_held_out__{selection}__{window}__{proc.key}"] = (
                         held_sep
                     )
-                arrays[f"t_null__{selection}__{window}__{proc.key}"] = t_null
+                for null, t_null in t_nulls.items():
+                    arrays[
+                        f"{_NULL_ARRAY[null]}__{selection}__{window}__{proc.key}"
+                    ] = t_null
                 cell_rows.append(row)
                 _logger.info(
                     f"[{selection}, {window}] {proc.label}: {row['members']}; Placebo "
                     f"{row['placebo40']:+.3f} (t {row['placebo40_t']:.2f}), Pl−Ps "
-                    f"{row['separation40']:+.3f} (t {row['t40']:+.2f}), p_joint "
-                    f"{row['p_joint']:.4f}"
+                    f"{row['separation40']:+.3f} (t {row['t40']:+.2f}); p_joint "
+                    f"Pl−Ps {row['p_joint']:.4f}, Placebo {row['p_joint_snr']:.4f}"
                     + (
                         f"; held out Placebo {row['loo_placebo40']:+.3f}, Pl−Ps "
                         f"{row['loo_separation40']:+.3f}"
@@ -610,8 +654,9 @@ def run_store(
         sign_vectors=ctx.sign_vectors,
         procedures=np.asarray([f"{p.key}__{'__'.join(p.cell)}" for p in procedures]),
         flips=flips,
-        picks=picks.astype(np.float32),
-        criterion_scores=scores,
+        nulls=np.asarray(nulls),
+        **{f"picks__{n}": v.astype(np.float32) for n, v in null_picks.items()},
+        criterion_scores=scores[0],
         **({} if loo is None else {"loo_picks": loo.astype(np.float32)}),
         **({} if whole_times is None else {"whole_times": whole_times}),
         **arrays,
@@ -671,25 +716,31 @@ def _draw(
             title=f"Every pick, tested at {selection} — {cell_tag}",
             save_path=cell_dir / f"{prefix}pick_comparison.png",
         )
-        if rows["p_joint"].notna().any():
+        for null, column in _P_COLUMNS.items():
+            if not rows[column].notna().any():
+                continue
             ccp.plot_null_grid(
                 [
                     (
                         procedures[j].label,
-                        arrays[f"t_null__{selection}__{window}__{procedures[j].key}"],
+                        arrays[
+                            f"{_NULL_ARRAY[null]}__{selection}__{window}__"
+                            f"{procedures[j].key}"
+                        ],
                         float(
                             rows.loc[
-                                rows["procedure"] == procedures[j].key, "p_joint"
+                                rows["procedure"] == procedures[j].key, column
                             ].iloc[0]
                         ),
                     )
                     for j in applicable
                 ],
-                xlabel=f"{selection} paired t, Pl − Ps (each relabelling's own pick)",
-                title=f"Selection-aware nulls — {cell_tag}",
-                save_path=cell_dir / f"{prefix}null_distributions.png",
+                xlabel=f"{selection} {_NULL_XLABEL[null]} (each relabelling's own "
+                "pick)",
+                title=f"Selection-aware nulls, {pc.NULL_LABELS[null]} — {cell_tag}",
+                save_path=cell_dir / f"{prefix}{_NULL_FIGURE[null]}.png",
             )
-        plt.close("all")
+            plt.close("all")
 
         # The 40 Hz landscape: every binary mix, every pick.
         placebo, psilocybin = data.binary_values[(selection, window)]

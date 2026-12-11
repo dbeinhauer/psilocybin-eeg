@@ -95,6 +95,13 @@ reference, ``ASSR-mask (log, PCA, z)``: the PCA mask on that same signal, the
 like-for-like reference for what the decomposition was handed. The other three
 references stay as for every store, so the two variants share them.
 
+**One condition of a join** (``--conditions Placebo`` on a joined store): only the
+``snr`` family, on every participant the store holds under that condition, paired or
+not. For ``corrca_channel_placebo_fit_all`` that is the Placebo SNR on every valid
+Placebo recording, where the two-condition pass reads the pairs only. Its files carry
+the condition, ``assr_snr_grid__<variant>__<Condition>__<spectrum>__pca<N>*``, and its
+figures go to ``snr_grid_<Condition>/``; it draws nothing into the fit's directory.
+
 **Individual conditions.** ``--variant corrca_channel_individual_conditions`` reads
 the per-condition stores, one pass per ``--conditions`` entry, each on its own
 condition alone. Their filters differ between the conditions, so there is nothing to
@@ -284,6 +291,7 @@ _STORE_CONDITIONS = {
     IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS: ConditionVariants.JOINED_TRACKS,
     # Fitted on Placebo alone, but every recording of the join is stored.
     IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT: ConditionVariants.JOINED_SEPARATE,
+    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL: ConditionVariants.JOINED_SEPARATE,
     IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT: ConditionVariants.JOINED_SEPARATE,
 }
 
@@ -643,6 +651,30 @@ def run(args: argparse.Namespace) -> None:
             )
 
 
+def pass_names(
+    variant: IvaVariants,
+    store_condition: ConditionVariants,
+    conditions: list[str],
+) -> tuple[str, str, str | None]:
+    """``(file token, plot subdirectory, condition)`` of one pass over a store.
+
+    A joined store read on one condition gets the condition in both names, so that
+    pass writes beside the two-condition pass, not over it; *condition* is then that
+    condition, else ``None``. An individual-condition store carries its condition
+    in the file token already, and in the fit's directory.
+    """
+    if variant in CORRCA_INDIVIDUAL_VARIANTS:
+        return f"{variant.value}__{store_condition.value}", _PLOTS_SUBDIR, None
+    if len(conditions) == 1:
+        condition = conditions[0]
+        return (
+            f"{variant.value}__{condition}",
+            f"{_PLOTS_SUBDIR}_{condition}",
+            condition,
+        )
+    return variant.value, _PLOTS_SUBDIR, None
+
+
 def run_store(
     args: argparse.Namespace,
     variant: IvaVariants,
@@ -664,6 +696,9 @@ def run_store(
     music_type = MusicTypeVariants(args.music_type)
     coordinate_system = CoordinateSystems(args.coordinate_system)
     conditions = at.resolve_conditions(conditions or list(REAL_CONDITIONS))
+    store_token, plots_subdir, condition_pass = pass_names(
+        variant, store_condition, conditions
+    )
 
     # ---- 1. store and operators -------------------------------------------
     try:
@@ -996,9 +1031,7 @@ def run_store(
         n_pca=args.n_pca,
         root=args.save_dir,
     )
-    plots_dir = (
-        fit_dir / baseline_token if baseline_token else fit_dir
-    ) / _PLOTS_SUBDIR
+    plots_dir = (fit_dir / baseline_token if baseline_token else fit_dir) / plots_subdir
     plot_prefix = "" if args.band is None else f"{args.band}_"
     # The statistical figures here; the TF maps and topographies are the fit's, in its
     # own directory (where step 8 adds the swapped_filter ones).
@@ -1126,11 +1159,6 @@ def run_store(
         else ProjectPaths.PROJECT_ROOT / "results" / experiment.value
     )
     results_root.mkdir(parents=True, exist_ok=True)
-    store_token = (
-        f"{variant.value}__{store_condition.value}"
-        if variant in CORRCA_INDIVIDUAL_VARIANTS
-        else variant.value
-    )
     # The band-swap reading gets files of its own, under a name the notebooks'
     # assr_snr_grid__* globs never pick up.
     # Another baseline likewise: assr_snr_grid_baseline_<lo>_<hi>ms__*.
@@ -1214,7 +1242,12 @@ def run_store(
 
     # ---- 8. the swapped filters' TF maps, in the fit's own directory --------
     # Last, so the statistics above are saved whatever happens here.
-    if swapped_r is not None and not args.skip_plots and not baseline_token:
+    if (
+        swapped_r is not None
+        and not args.skip_plots
+        and not baseline_token
+        and condition_pass is None
+    ):
         fit_dir.mkdir(parents=True, exist_ok=True)
         reading = CORRCA_SWAPPED_READING
         swapped_r.to_csv(
@@ -1252,7 +1285,7 @@ def run_store(
             )
 
     # ---- 9. another baseline: the stimulus-averaged TF maps under it --------
-    if baseline_token and not args.skip_plots:
+    if baseline_token and not args.skip_plots and condition_pass is None:
         lo, hi = args.baseline
         out_dir = fit_dir / baseline_token
         drawn = min(n_components, MAX_DRAWN_COMPONENTS)

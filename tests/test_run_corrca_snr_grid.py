@@ -16,9 +16,11 @@ from scripts.run_corrca_snr_grid import (
     baseline_label,
     baseline_window,
     corrca_operators,
+    pass_names,
     run,
 )
 from src.analysis import assr_trials as at
+from src.definitions.fields import ConditionVariants, IvaVariants
 
 N_CHANNELS, N_COMPONENTS = 12, 4
 
@@ -172,3 +174,18 @@ def test_a_single_condition_is_tested_only_for_snr():
     )
     assert {r["family"] for r in rows} == {"snr"}
     assert len(rows) == len(at.MASK_LABELS) * n_components
+
+
+def test_one_condition_of_a_join_writes_beside_the_paired_pass():
+    variant = IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL
+    join = ConditionVariants.JOINED_SEPARATE
+    paired = pass_names(variant, join, ["Placebo", "Psilocybin"])
+    placebo = pass_names(variant, join, ["Placebo"])
+    assert paired == (variant.value, "snr_grid", None)
+    assert placebo == (f"{variant.value}__Placebo", "snr_grid_Placebo", "Placebo")
+
+
+def test_an_individual_condition_store_keeps_its_names():
+    variant = IvaVariants.CORRCA_CHANNEL_INDIVIDUAL_CONDITIONS
+    names = pass_names(variant, ConditionVariants.PLACEBO, ["Placebo"])
+    assert names == (f"{variant.value}__Placebo", "snr_grid", None)

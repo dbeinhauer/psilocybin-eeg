@@ -20,11 +20,19 @@ a :class:`Procedure`, which combines a selection space, a criterion and a kind:
 * **kind** — ``binary`` (the enumerated sign vectors) or ``continuous`` (any direction,
   :func:`~src.analysis.component_combination.maximise_direction`).
 
-Every pick is tested on the same quantity: the one-sided paired t of its 40 Hz
-Placebo − Psilocybin (:func:`tested_t`), an unsigned pick first oriented by its pooled
-40 Hz response, which a relabelling leaves unchanged. The null redoes the whole
-procedure under each condition relabelling (:func:`pick`, with *flips*), so the p of a
-pick pays for its selection whatever the space, criterion and kind.
+Every pick is tested twice at 40 Hz, one-sided, each test against its own *null*
+(:data:`NULLS`, :func:`tested_t`):
+
+* ``separation`` — the paired t of Placebo − Psilocybin; a relabelling swaps the two
+  conditions of some participants.
+* ``snr`` — the one-sample t of the Placebo value against 0; a relabelling negates
+  some participants' Placebo (their stimulus-locked response, as no response leaves
+  it symmetric about 0) and leaves Psilocybin as it is.
+
+An unsigned pick is first oriented by its pooled 40 Hz response (Placebo +
+Psilocybin) under the same relabelling. Each null redoes the whole procedure under
+every relabelling (:func:`pick`, with *flips* and *null*), so the p of a pick pays for
+its selection whatever the space, criterion and kind.
 
 All functions are pure (no I/O, no plotting) and never mutate their inputs.
 """
@@ -44,6 +52,14 @@ KINDS: tuple[str, ...] = ("binary", "continuous")
 #: Short names for tables, legends and titles.
 SPACE_LABELS = {"40hz": "40 Hz", "onset": "TF onset", "whole": "TF whole"}
 CRITERION_LABELS = {"separation": "Pl−Ps", "snr": "Placebo SNR"}
+
+#: The two tests and their relabellings: ``separation`` swaps a participant's
+#: conditions, ``snr`` negates their Placebo.
+NULLS: tuple[str, ...] = ("separation", "snr")
+NULL_LABELS = {
+    "separation": "Pl > Ps at 40 Hz (condition swaps)",
+    "snr": "Placebo > 0 at 40 Hz (Placebo sign flips)",
+}
 
 #: Map values (participants × mixes × pixels) one block of a map criterion holds.
 _MAP_BLOCK_VALUES: int = 4_000_000
@@ -168,15 +184,28 @@ class MapStatistics:
         )
 
 
+def _check_null(null: str) -> None:
+    if null not in NULLS:
+        raise ValueError(f"null must be one of {NULLS}; got {null!r}.")
+
+
 def _relabel(
-    placebo: np.ndarray, psilocybin: np.ndarray, flips: np.ndarray
+    placebo: np.ndarray,
+    psilocybin: np.ndarray,
+    flips: np.ndarray,
+    null: str = "separation",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The two conditions after swapping those of the participants *flips* marks."""
+    """The two conditions under the relabelling *flips* (``(P,)``, along axis 0):
+    the marked participants' conditions swapped (``separation``) or their Placebo
+    negated (``snr``)."""
+    _check_null(null)
     shape = (-1,) + (1,) * (np.ndim(placebo) - 1)
-    swapped = np.asarray(flips, dtype=bool).reshape(shape)
+    marked = np.asarray(flips, dtype=bool).reshape(shape)
+    if null == "snr":
+        return np.where(marked, -placebo, placebo), psilocybin
     return (
-        np.where(swapped, psilocybin, placebo),
-        np.where(swapped, placebo, psilocybin),
+        np.where(marked, psilocybin, placebo),
+        np.where(marked, placebo, psilocybin),
     )
 
 
@@ -185,13 +214,15 @@ def map_t(
     psilocybin: np.ndarray,
     criterion: str,
     flips: np.ndarray | None = None,
+    null: str = "separation",
 ) -> np.ndarray:
     """The moderated t of every pixel of every mix's map.
 
     :param placebo: ``(P, M, ...)`` maps; *psilocybin* the same.
     :param criterion: ``separation``: the paired t of Pl − Ps; ``snr``: the
         one-sample t of the Placebo map.
-    :param flips: ``(P,)`` participants whose conditions are swapped.
+    :param flips: ``(P,)`` the participants the relabelling marks (:func:`_relabel`).
+    :param null: How *flips* relabels.
     :return: ``(M, ...)``.
     """
     if criterion not in CRITERIA:
@@ -200,7 +231,7 @@ def map_t(
     psilocybin = np.asarray(psilocybin, dtype=float)
     n, n_mixes = placebo.shape[:2]
     if flips is not None:
-        placebo, psilocybin = _relabel(placebo, psilocybin, flips)
+        placebo, psilocybin = _relabel(placebo, psilocybin, flips, null)
     values = placebo - psilocybin if criterion == "separation" else placebo
     flat = values.reshape(n, n_mixes, -1)
     t = cc.moderated_t_from_sums(flat.sum(axis=0), (flat**2).sum(axis=0), n)
@@ -212,6 +243,7 @@ def map_energy(
     psilocybin: np.ndarray,
     criterion: str,
     flips: np.ndarray | None = None,
+    null: str = "separation",
 ) -> np.ndarray:
     """``(M,)`` each mix's energy: the mean moderated t² over its map (:func:`map_t`).
 
@@ -229,6 +261,7 @@ def map_energy(
                     np.asarray(psilocybin)[:, i : i + block],
                     criterion,
                     flips,
+                    null,
                 ).reshape(min(block, n_mixes - i), -1)
                 ** 2
             ).mean(axis=-1)
@@ -242,13 +275,14 @@ def value_criterion(
     psilocybin: np.ndarray,
     criterion: str,
     flips: np.ndarray | None = None,
+    null: str = "separation",
 ) -> np.ndarray:
     """``(M,)`` a 40 Hz criterion, signed: mean Pl − Ps, or mean Placebo.
 
     :param placebo: ``(P, M)`` per-participant values; *psilocybin* the same.
     """
     if flips is not None:
-        placebo, psilocybin = _relabel(placebo, psilocybin, flips)
+        placebo, psilocybin = _relabel(placebo, psilocybin, flips, null)
     return cc.objective_values(placebo, psilocybin, criterion).mean(axis=0)
 
 
@@ -261,7 +295,8 @@ def value_criterion(
 class PickData:
     """Everything the procedures pick from, for one store.
 
-    The binary tables are read once here, as a relabelling only regroups them.
+    The binary tables are read once here, as a relabelling only regroups or negates
+    them.
 
     :param sign_vectors: ``(M, K)`` the canonical half of the binary mixes.
     :param signed_vectors: ``(M', K)`` the binary mixes a signed (40 Hz) criterion
@@ -326,26 +361,32 @@ def _map_key(procedure: Procedure) -> tuple[str, ...]:
 
 
 def pick(
-    procedure: Procedure, data: PickData, flips: np.ndarray | None = None
+    procedure: Procedure,
+    data: PickData,
+    flips: np.ndarray | None = None,
+    null: str = "separation",
 ) -> tuple[np.ndarray, float]:
     """The mix *procedure* picks, under the relabelling *flips*.
 
-    :param flips: ``(P,)`` participants whose conditions are swapped; ``None`` is the
-        observed labelling.
+    :param flips: ``(P,)`` the participants the relabelling marks; ``None`` is the
+        observed data.
+    :param null: How *flips* relabels (:func:`_relabel`).
     :return: ``(weights, score)`` — ``(K,)`` with the largest ``|c_k|`` 1 (a binary
         pick is its sign vector), and the criterion's value.
     """
     if procedure.space == "40hz":
         if procedure.kind == "binary":
             placebo, psilocybin = data.binary_values[procedure.cell]
-            scores = value_criterion(placebo, psilocybin, procedure.criterion, flips)
+            scores = value_criterion(
+                placebo, psilocybin, procedure.criterion, flips, null
+            )
             best = int(np.argmax(scores))
             return data.signed_vectors[best].astype(float), float(scores[best])
         stats = data.values[procedure.cell]
 
         def score(w: np.ndarray) -> np.ndarray:
             return value_criterion(
-                stats[0].values(w), stats[1].values(w), procedure.criterion, flips
+                stats[0].values(w), stats[1].values(w), procedure.criterion, flips, null
             )
 
         starts, block = data.signed_vectors, 512
@@ -353,14 +394,14 @@ def pick(
         key = _map_key(procedure)
         if procedure.kind == "binary":
             placebo, psilocybin = data.binary_maps[key]
-            scores = map_energy(placebo, psilocybin, procedure.criterion, flips)
+            scores = map_energy(placebo, psilocybin, procedure.criterion, flips, null)
             best = int(np.argmax(scores))
             return data.sign_vectors[best].astype(float), float(scores[best])
         stats = data.maps[key]
 
         def score(w: np.ndarray) -> np.ndarray:
             return map_energy(
-                stats[0].maps(w), stats[1].maps(w), procedure.criterion, flips
+                stats[0].maps(w), stats[1].maps(w), procedure.criterion, flips, null
             )
 
         n_participants = stats[0].numerator.shape[0]
@@ -382,25 +423,32 @@ def tested_t(
     psilocybin: cc.TrialStatistics,
     *,
     orient: bool,
+    null: str = "separation",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The 40 Hz paired t of each relabelling's pick, read under that relabelling.
+    """The 40 Hz t of each relabelling's pick, read under that relabelling.
 
     :param picks: ``(N, K)`` relabelling *i*'s pick in row *i*.
     :param flips: ``(N, P)`` the relabellings; row 0 the observed one.
     :param placebo: The tested cell's statistics; *psilocybin* the same.
-    :param orient: Flip each pick so its pooled 40 Hz response is positive (an
-        unsigned criterion's pick); the pooled response does not depend on the
-        labels, so the orientation is blind to them.
+    :param orient: Flip each pick so its pooled 40 Hz response (Placebo +
+        Psilocybin, as relabelled) is positive: an unsigned criterion's pick. A
+        condition swap leaves the pooled response as it is.
+    :param null: ``separation``: the paired t of Pl − Ps under condition swaps;
+        ``snr``: the one-sample t of Placebo under Placebo sign flips.
     :return: ``(t, orientation)``, each ``(N,)``.
     """
+    _check_null(null)
     pl = placebo.values(picks)  # (P, N)
     ps = psilocybin.values(picks)
-    swapped = np.asarray(flips, dtype=bool).T
-    pl_r, ps_r = np.where(swapped, ps, pl), np.where(swapped, pl, ps)
+    marked = np.asarray(flips, dtype=bool).T
+    if null == "snr":
+        pl_r, ps_r = np.where(marked, -pl, pl), ps
+    else:
+        pl_r, ps_r = np.where(marked, ps, pl), np.where(marked, pl, ps)
     orientation = np.ones(pl.shape[1])
     if orient:
-        orientation = np.where((pl + ps).mean(axis=0) < 0, -1.0, 1.0)
-    d = (pl_r - ps_r) * orientation
+        orientation = np.where((pl_r + ps_r).mean(axis=0) < 0, -1.0, 1.0)
+    d = (pl_r - ps_r if null == "separation" else pl_r) * orientation
     n = d.shape[0]
     return cc.t_from_sums(d.sum(axis=0), (d**2).sum(axis=0), n), orientation
 

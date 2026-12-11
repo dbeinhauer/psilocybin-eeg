@@ -27,7 +27,9 @@ skips them):
   participant read through it, then the Wilcoxon of the ``P`` held-out differences.
 
 The swap null is exact only when the filters did not see the condition labels: the
-time- and subject-axis joins. ``placebo_fit`` / ``psilocybin_fit`` get a warning.
+time- and subject-axis joins. ``placebo_fit`` / ``placebo_fit_all`` / ``psilocybin_fit``
+get a warning. ``placebo_fit_all`` (filters fitted on every valid Placebo recording,
+the unpaired ones included) is read on the pairs, as every store is.
 
 **Drawn for each grid cell and λ, its top ``--draw_top`` mixes** (default 3; the
 stage-06b plotters), each titled ``Mix r: <combination>`` (``r`` its rank there): the
@@ -196,12 +198,20 @@ RUNS = {
     "tracks": IvaVariants.CORRCA_CHANNEL_JOINED_TRACKS,
     "separate": IvaVariants.CORRCA_CHANNEL_JOINED_SEPARATE,
     "placebo_fit": IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT,
+    # Fitted on every valid Placebo recording; read here on the pairs, as any store.
+    "placebo_fit_all": IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL,
     "psilocybin_fit": IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT,
 }
-#: Fits whose filters saw only one condition: the swap null is not exact for them.
+#: Fits whose filters saw only one condition, on raw or log power: the swap null is
+#: not exact for them.
 _LABEL_DEPENDENT = {
-    IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT,
-    IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT,
+    fit
+    for full in (
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT,
+        IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL,
+        IvaVariants.CORRCA_CHANNEL_PSILOCYBIN_FIT,
+    )
+    for fit in (full, CORRCA_LOG_OF[full])
 }
 MIX_PREFIX = "Mix"
 #: Above this many mixes the cache read gets slow; --max_components cuts it down.
