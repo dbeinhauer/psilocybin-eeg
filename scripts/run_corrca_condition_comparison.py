@@ -89,6 +89,14 @@ Figures (panels labelled ``CC <k>``):
   - ``non_roi_masked_*`` — the same with the ASSR electrodes zeroed instead: what the
     rest of the head carries. The two add up to the full maps. Only with
     ``--roi_masked``.
+  - ``shift_null/corrca_shift_null`` (+ ``_coherence``, ``.csv``, ``.npz``) — only
+    with ``--shift_null N``: CorrCA refitted on N sets of circularly shifted
+    recordings, which destroys the alignment across recordings and nothing else.
+    The fit's ISC, Placebo 40 Hz response and Placebo − Psilocybin difference per
+    component (and as the best component) against the shifted fits', which are read
+    on the unshifted recordings like the fit's. ``_coherence`` plots each shifted
+    fit's ISC against how well its shifts happen to realign the near-periodic
+    stimulus.
   - ``swapped_filter_*`` TF maps (the raw <-> log twin's filters on this fit's input)
     are drawn into this directory by ``run_corrca_snr_grid.py``, after every fit is
     stored, not here.
@@ -154,6 +162,7 @@ import numpy as np  # noqa: E402
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from scripts.analysis_common import (  # noqa: E402
+    CORRCA_ALIGNMENT_NOTE_NONE,
     CORRCA_ALL_VALID_FIT_RUNS,
     CORRCA_MASKED_READINGS,
     CORRCA_FIT_CONDITION_LABELS,
@@ -161,7 +170,9 @@ from scripts.analysis_common import (  # noqa: E402
     CorrcaFit,
     drawn_components,
     add_corrca_condition_args,
+    add_corrca_shift_null_args,
     anchor_corrca_signs,
+    corrca_anchor_mask,
     corrca_plots_dir,
     corrca_refit_path,
     corrca_store_extras,
@@ -174,6 +185,7 @@ from scripts.analysis_common import (  # noqa: E402
     write_condition_isc,
     write_corrca_condition_report,
     write_corrca_influence,
+    write_corrca_shift_null,
 )
 from scripts.notebook_helpers import load_joined_condition_wavelets  # noqa: E402
 
@@ -251,6 +263,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "comparison reads the pairs either way."
         ),
     )
+    add_corrca_shift_null_args(parser)
     return parser
 
 
@@ -627,6 +640,34 @@ def run_corrca_condition_comparison(
             out_dir=out_dir,
             prefix=prefix,
         )
+        if args.shift_null > 0:
+            write_corrca_shift_null(
+                corrca,
+                fit_rows,
+                subject_participants,
+                subject_conditions,
+                {c.value: pooled.condition_onsets(c) for c in pooled.conditions},
+                freqs,
+                sfreq,
+                comp_indices,
+                n_surrogates=args.shift_null,
+                min_shift_s=args.shift_null_min_s,
+                seed=args.shift_null_seed,
+                electrode_mask=(
+                    None
+                    if alignment_note == CORRCA_ALIGNMENT_NOTE_NONE
+                    else corrca_anchor_mask(
+                        channel_names,
+                        coordinate_system,
+                        lenient_mask=args.lenient_mask,
+                    )
+                ),
+                label=label,
+                alignment_note=alignment_note,
+                out_dir=out_dir,
+                prefix=prefix,
+                logger=_logger,
+            )
         if not args.skip_influence:
             # The refits leave participants out of the data the filters were fitted
             # on, so a condition-fitted run refits, and reads, that condition alone.

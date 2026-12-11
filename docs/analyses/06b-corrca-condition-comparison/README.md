@@ -340,6 +340,62 @@ for the broadband join.
   onset response have different topographies, a broadband fit blends them. In that case
   restrict the band (`--band_range 30 50`).
 
+### Time-shift null: is the fit stimulus-locked synchrony?
+
+`--shift_null N` (`run_corrca_condition_comparison.py` and
+`run_corrca_condition_tracks.py`, off by default) asks how much
+of a fit depends on the recordings being aligned to each other. Each fitted recording
+is circularly shifted by its own random lag, at least `--shift_null_min_s` (2 s) from
+either end, and CorrCA is refitted. This is repeated N times (`--shift_null_seed`).
+The shift keeps everything inside a recording: its spectrum, its channel covariance and
+its own stimulus-locked response. Only the timing shared across recordings is lost.
+
+- **The tracks join.** A participant's row is their Placebo track followed by their
+  Psilocybin track. Each track is shifted on its own, so neither rolls across the
+  splice into the other condition, and every track loses its alignment as a
+  separate recording would.
+- **Exact and cheap.** A circular shift leaves every `R_kk` unchanged, so `R_w`, its
+  shrinkage and its retained subspace are the fit's. The fit's filters span and
+  whiten that subspace, so a shifted refit is the `K × K` eigenproblem of the shifted
+  **sources'** between-recording covariance (`corrca.shift_null_fits`). The channels
+  are never read again. The run logs how closely the sources reproduce the fit's ISC
+  (a check that they are the right basis).
+- **Read like the fit.** Each shifted fit's components get the fit's sign rule (the
+  shared pattern positive over the ASSR electrodes, `corrca.shift_null_signs`). They
+  are then read on the **unshifted** recordings, so the test compares filters, not
+  data:
+  - **ISC**: the shifted fit's own eigenvalue against the fit's, rank-matched.
+  - **Placebo 40 Hz**: the mean over the paired participants of the SNR grid's
+    `full` value. That value is, per trial, the 0–0.5 s mean minus the pre-onset
+    mean, divided by the pre-onset SD pooled over trials, then the median over
+    trials. Any weighting of the `K` components gives it exactly
+    (`component_combination.TrialStatistics`), so the null filters cost nothing to
+    read.
+  - **Placebo − Psilocybin 40 Hz**: the paired mean difference of the same value.
+  - The table also carries the participant t of both 40 Hz values.
+- **Per component and best.** Component *k* is compared with the shifted fits'
+  component *k*. The `best` row compares the largest value over all components with
+  each surrogate's largest, so it pays for picking a component after the fact. `p` is
+  one-sided, `(1 + #{null ≥ fit}) / (1 + N)`; `z` is in null SDs.
+- **What a result means.** An ISC above its null says the component is synchrony
+  across recordings, not merely how one recording's covariance is shaped. A 40 Hz
+  value above its null says that the alignment, not just the spatial structure of the
+  ASSR, is what led CorrCA to that response. The ASSR is broad and strong inside
+  every recording, so shifted fits also find some of it; the null's centre shows how
+  much. A Placebo − Psilocybin difference that is **not** above its null means the
+  difference does not need CorrCA: any filter in the fit's subspace shows it. That is
+  not evidence that the difference is absent; the condition-swap nulls of stage 09
+  test that.
+- **The near-periodic stimulus.** Onsets are 1.27 s apart (SD 9 ms), so a shift only
+  re-draws each recording's phase within the stimulus cycle. A surrogate whose
+  phases happen to cluster realigns part of the response. That is part of the null
+  of "no shared timing", not a flaw in it, but it is shown: `_coherence` plots each
+  shifted fit's ISC against `|mean exp(2πi · shift / period)|`, which is 1 for the
+  fit itself.
+- **Not covered: one strong participant.** Alignment carried by a single participant
+  still beats this null. The leave-one-participant-out influence (above) is the check
+  for that.
+
 ## 4. Outputs
 
 ```
@@ -354,6 +410,9 @@ plots/06b-corrca-condition-comparison/<JoinedSeparate|JoinedTracks>_<MusicType>/
             corrca_influence.png, corrca_heldout_isc.png, corrca_influence.csv
             corrca_onset_influence.png, corrca_onset_heldout_isc.png,
             corrca_onset_influence.csv
+        shift_null/                                          (--shift_null N)
+            corrca_shift_null.png, corrca_shift_null_coherence.png,
+            corrca_shift_null.csv, corrca_shift_null.npz
         participants/*_cc<k>_participants_*.png
 plots/06b-corrca-condition-comparison/IndividualConditions_<MusicType>/
     <broadband|bands>/corrca_channel_individual_conditions/<Condition>/pca_<n>/

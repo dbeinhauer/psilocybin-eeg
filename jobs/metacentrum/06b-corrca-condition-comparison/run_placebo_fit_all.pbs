@@ -19,6 +19,10 @@
 #       add the log-power and ROI fits (any FITS needs the longer walltime)
 #   qsub -v FORCE_FIT=1 run_placebo_fit_all.pbs
 #       refit although a store for this N_PCA exists (default: read it back)
+#   qsub -v SHIFT_NULL=1000 run_placebo_fit_all.pbs
+#       add the time-shift null: 1000 CorrCA refits on circularly shifted recordings
+#   qsub -v SHIFT_NULL=1000,SHIFT_NULL_ONLY=1 -l walltime=1:00:00 run_placebo_fit_all.pbs
+#       only the null on the stored fit (no influence refits, no SNR grid)
 #
 # PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
 #   N_PCA          [5]     components = dimension of the covariance subspace
@@ -32,6 +36,10 @@
 #                  With FITS, request walltime=5:00:00.
 #   FORCE_FIT      [0]     1 refits each selected fit; 0 reads a stored one back
 #   PARALLEL_FITS  [2]     fits run at once (a memory budget, see RESOURCES)
+#   SHIFT_NULL     [0]     shifted refits of the time-shift null (0 = none), into
+#                          each fit's shift_null/; ~6 min per 1000 on one CPU
+#   SHIFT_NULL_ONLY [0]    1 skips the influence refits and the SNR grid, so a
+#                          stored fit is read back and only its null is added
 # END USAGE
 #
 # WHAT IT DOES
@@ -157,6 +165,11 @@ export SINGULARITYENV_FITS="$FITS" APPTAINERENV_FITS="$FITS"
 PARALLEL_FITS="${PARALLEL_FITS:-2}"
 echo "fits at once: $PARALLEL_FITS"
 export SINGULARITYENV_PARALLEL_FITS="$PARALLEL_FITS" APPTAINERENV_PARALLEL_FITS="$PARALLEL_FITS"
+SHIFT_NULL="${SHIFT_NULL:-0}"
+SHIFT_NULL_ONLY="${SHIFT_NULL_ONLY:-0}"
+echo "time-shift null: $SHIFT_NULL surrogate(s), null only: $SHIFT_NULL_ONLY"
+export SINGULARITYENV_SHIFT_NULL="$SHIFT_NULL" APPTAINERENV_SHIFT_NULL="$SHIFT_NULL"
+export SINGULARITYENV_SHIFT_NULL_ONLY="$SHIFT_NULL_ONLY" APPTAINERENV_SHIFT_NULL_ONLY="$SHIFT_NULL_ONLY"
 
 cat << 'EOF' > run_inside.sh
 #!/bin/bash
@@ -188,6 +201,12 @@ if [ "${FORCE_FIT:-0}" = "1" ]; then
     SKIP_STORED=()
 fi
 
+# The time-shift null; SHIFT_NULL_ONLY drops the influence refits and the grid.
+SHIFT_FLAGS=(--shift_null "${SHIFT_NULL:-0}")
+if [ "${SHIFT_NULL_ONLY:-0}" = "1" ]; then
+    SHIFT_FLAGS+=(--skip_influence)
+fi
+
 echo "=== fit at $(date) ==="
 python /mnt/scripts/run_corrca_condition_comparison.py \
     --experiment assr \
@@ -204,7 +223,12 @@ python /mnt/scripts/run_corrca_condition_comparison.py \
     --save_dir /mnt/plots \
     --n_jobs -1 \
     --parallel_fits "${PARALLEL_FITS:-2}" \
-    "${FIT_FLAGS[@]}" "${MASKED_FLAG[@]}"
+    "${FIT_FLAGS[@]}" "${MASKED_FLAG[@]}" "${SHIFT_FLAGS[@]}"
+
+if [ "${SHIFT_NULL_ONLY:-0}" = "1" ]; then
+    echo "=== SHIFT_NULL_ONLY: SNR grid skipped ==="
+    exit 0
+fi
 
 echo "=== SNR grid, the pairs, at $(date) ==="
 python /mnt/scripts/run_corrca_snr_grid.py \

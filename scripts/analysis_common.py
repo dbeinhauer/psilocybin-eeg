@@ -59,7 +59,12 @@ from src.analysis.corrca import (
     map_influence,
     subset_refit_filters,
     condition_isc,
+    draw_circular_shifts,
     paired_condition_test,
+    phase_coherence,
+    shift_null_fits,
+    shift_null_signs,
+    shift_null_table,
 )
 from src.analysis.data_representations import (
     subset as data_subset,
@@ -96,6 +101,8 @@ from src.visualization.corrca_plots import (
     plot_participant_heldout_isc,
     plot_participant_influence,
     plot_shared_topomaps,
+    plot_shift_null,
+    plot_shift_null_coherence,
 )
 from src.visualization.mean_variance_plots import (
     plot_timeseries,
@@ -1332,6 +1339,302 @@ def write_corrca_condition_report(
         save_path=out_dir / f"{prefix}corrca_condition_isc.png",
     )
     plt.close("all")
+
+
+#: Subdirectory of a stage-06b fit's plot directory holding the shift-null products.
+SHIFT_NULL_SUBDIR = "shift_null"
+
+#: Row labels of the shift-null figure, in drawing order.
+SHIFT_NULL_METRICS: dict[str, str] = {
+    "isc": "ISC (fit)",
+    "placebo_40hz": "Placebo 40 Hz\n(baseline SD)",
+    "contrast_40hz": "Placebo − Psilocybin\n40 Hz (baseline SD)",
+}
+
+
+def add_corrca_shift_null_args(parser: argparse.ArgumentParser) -> None:
+    """The time-shift null's options (:func:`write_corrca_shift_null`)."""
+    shift = parser.add_argument_group("time-shift null")
+    shift.add_argument(
+        "--shift_null",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Refit CorrCA on N sets of circularly shifted recordings (alignment across "
+            "recordings destroyed, nothing else) and test the fit's ISC, Placebo 40 Hz "
+            "response and Placebo - Psilocybin difference against them, into "
+            "shift_null/. 0 skips it."
+        ),
+    )
+    shift.add_argument(
+        "--shift_null_min_s",
+        type=float,
+        default=2.0,
+        help="Smallest shift, in seconds, from either end of the recording.",
+    )
+    shift.add_argument("--shift_null_seed", type=int, default=0)
+
+
+def corrca_anchor_mask(
+    channel_names: Sequence[str],
+    coordinate_system: CoordinateSystems,
+    *,
+    lenient_mask: bool,
+) -> np.ndarray | None:
+    """The ASSR electrodes :func:`anchor_corrca_signs` orients on; ``None`` without."""
+    from src.io.loading import assr_electrode_mask
+
+    try:
+        present = assr_electrode_mask(channel_names, coordinate_system, strict=False)
+    except FileNotFoundError:
+        return None
+    if not present.any():
+        return None
+    return assr_electrode_mask(
+        channel_names, coordinate_system, strict=not lenient_mask
+    )
+
+
+def _one_sample_t(values: np.ndarray) -> np.ndarray:
+    """t of the mean over axis 0 (participants); 0 where there is no spread."""
+    n = values.shape[0]
+    sd = values.std(axis=0, ddof=1)
+    out = np.zeros(sd.shape)
+    np.divide(values.mean(axis=0), sd / np.sqrt(n), out=out, where=sd > 0)
+    return out
+
+
+def _component_40hz_statistics(
+    sources: np.ndarray,
+    rows: Sequence[int],
+    onsets: np.ndarray,
+    freq_index: int,
+    pre: int,
+    post: int,
+    baseline_mask: np.ndarray,
+    window: np.ndarray,
+):
+    """The ``K`` components' trial statistics at one frequency, one per recording."""
+    from src.analysis import assr_trials as at
+    from src.analysis.component_combination import TrialStatistics, trial_statistics
+
+    contrasts, covariances = [], []
+    for r in rows:
+        trials, _ = at.cut_trials(sources[r, :, freq_index, :], onsets, pre, post)
+        by_window, covariance = trial_statistics(
+            trials, baseline_mask, {"stimulus": window}
+        )
+        contrasts.append(by_window["stimulus"])
+        covariances.append(covariance)
+    return TrialStatistics(np.stack(contrasts), np.stack(covariances))
+
+
+def write_corrca_shift_null(
+    corrca: CorrcaDecomposition,
+    fit_rows: Sequence[int] | None,
+    participants: Sequence[str],
+    conditions: Sequence[str],
+    onsets: Mapping[str, np.ndarray | None],
+    freqs: np.ndarray,
+    sfreq: float,
+    comp_indices: Sequence[int],
+    *,
+    n_surrogates: int,
+    min_shift_s: float,
+    seed: int,
+    electrode_mask: np.ndarray | None,
+    label: str,
+    alignment_note: str | None,
+    out_dir: Path,
+    prefix: str,
+    logger: logging.Logger,
+    segments: Sequence[tuple[int, int]] | None = None,
+    readout_sources: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """Test a stage-06b fit against CorrCA refitted on circularly shifted recordings.
+
+    Every fitted recording is shifted by its own random lag (at least *min_shift_s*
+    from either end), which destroys the alignment across recordings and nothing
+    else, and CorrCA is refitted (:func:`~src.analysis.corrca.shift_null_fits`, exact
+    in the fit's own subspace). Each shifted fit's components are oriented by the
+    fit's own sign rule and read on the **unshifted** recordings like the fit's:
+    their ISC, each paired participant's Placebo 40 Hz response (the SNR grid's
+    ``full`` value: per trial, the 0-0.5 s mean minus the pre-onset mean over the
+    pooled pre-onset SD, median over trials) and its Placebo − Psilocybin
+    difference. The fit is set against them component by component and as the best
+    component (:func:`~src.analysis.corrca.shift_null_table`).
+
+    :param corrca: The oriented fit, its sources on every recording.
+    :param fit_rows: Rows of *corrca.sources* the filters were fitted on; ``None``
+        = every one.
+    :param participants: Participant of every read-out row (see *readout_sources*).
+    :param conditions: Condition of every read-out row.
+    :param onsets: Condition → onset samples on the read-out time axis, or ``None``.
+    :param freqs: The sources' frequency grid.
+    :param electrode_mask: The fit's sign anchor (:func:`corrca_anchor_mask`).
+    :param segments: ``[start, stop)`` spans of *corrca.sources*' time axis shifted
+        each on its own (the condition tracks of a time-concatenated join), each
+        at least *min_shift_s* from its own ends; ``None`` shifts the whole axis.
+    :param readout_sources: ``(R, K, F, T)`` the fit's sources one row per
+        (participant, condition), for the 40 Hz read-out, when *corrca.sources*
+        is not laid out that way (a time-concatenated join); ``None`` reads
+        *corrca.sources*.
+    :return: The table written to ``shift_null/<prefix>corrca_shift_null.csv``.
+    """
+    import matplotlib.pyplot as plt
+
+    from src.analysis import assr_trials as at
+    from src.analysis.iva_quality import ASSR_FREQ
+    from src.definitions.constants import AssrEpoch
+
+    sources, model = corrca.sources, corrca.model
+    n_rows, n_components = sources.shape[:2]
+    rows = list(range(n_rows)) if fit_rows is None else [int(r) for r in fit_rows]
+    lengths = sources.shape[-1] if segments is None else [b - a for a, b in segments]
+    min_shift = int(round(min_shift_s * sfreq))
+    shifts = draw_circular_shifts(
+        n_surrogates, len(rows), lengths, min_shift, np.random.default_rng(seed)
+    )
+
+    # The fit's own sources must reproduce its ISC, or they are not the basis the
+    # null is exact in (e.g. a store written at low precision).
+    unshifted = shift_null_fits(
+        sources,
+        np.zeros((1, *shifts.shape[1:]), dtype=int),
+        rows=rows,
+        segments=segments,
+    )
+    drift = float(np.max(np.abs(unshifted.isc[0] - model.isc)))
+    (logger.warning if drift > 1e-3 else logger.info)(
+        f"[{label}] shift null: the sources reproduce the fit's ISC to {drift:.1e}"
+    )
+    null = shift_null_fits(sources, shifts, rows=rows, segments=segments)
+    if readout_sources is not None:
+        sources = readout_sources
+    n_times = sources.shape[-1]
+    null = null.oriented(shift_null_signs(null, model.patterns, electrode_mask))
+
+    observed = {"isc": np.asarray(model.isc, dtype=float)}
+    distributions = {"isc": null.isc}
+    extras: dict[str, np.ndarray] = {}
+
+    placebo = ConditionVariants.PLACEBO.value
+    psilocybin = ConditionVariants.PSILOCYBIN.value
+    has_onsets = all(onsets.get(c) is not None for c in dict.fromkeys(conditions))
+    if not freqs.min() <= ASSR_FREQ <= freqs.max() or not has_onsets:
+        logger.warning(
+            f"[{label}] shift null: no {ASSR_FREQ:g} Hz bin or no stimulus onsets; "
+            "only the ISC is tested."
+        )
+    elif placebo in conditions:
+        freq_index = int(at.frequency_selection(freqs, ASSR_FREQ)[0])
+        geometry = {
+            c: at.epoch_geometry(onsets[c], n_times, sfreq)
+            for c in dict.fromkeys(conditions)
+        }
+        pre, post = at.common_epoch_window(geometry)
+        times = at.epoch_time_base(pre, post, sfreq)
+        baseline_mask, window = times < 0.0, AssrEpoch.stimulus_mask(times)
+
+        # Placebo participants, paired with their Psilocybin row where there is one.
+        row_of = {(p, c): i for i, (p, c) in enumerate(zip(participants, conditions))}
+        order = [p for p, c in zip(participants, conditions) if c == placebo]
+        if psilocybin in conditions:
+            order = [p for p in order if (p, psilocybin) in row_of]
+        weights = null.weights()
+        values, null_values = {}, {}
+        for condition in (placebo, psilocybin):
+            if condition not in conditions:
+                continue
+            stats = _component_40hz_statistics(
+                sources,
+                [row_of[(p, condition)] for p in order],
+                geometry[condition][0],
+                freq_index,
+                pre,
+                post,
+                baseline_mask,
+                window,
+            )
+            values[condition] = stats.values(np.eye(n_components))  # (P, K)
+            null_values[condition] = stats.values(weights).reshape(
+                len(order), n_surrogates, n_components
+            )
+            extras[f"values_{condition}"] = values[condition]
+            extras[f"null_values_{condition}"] = null_values[condition]
+        extras["participants"] = np.asarray(order)
+        observed["placebo_40hz"] = values[placebo].mean(axis=0)
+        observed["placebo_40hz_t"] = _one_sample_t(values[placebo])
+        distributions["placebo_40hz"] = null_values[placebo].mean(axis=0)
+        distributions["placebo_40hz_t"] = _one_sample_t(null_values[placebo])
+        if psilocybin in values:
+            diff = values[placebo] - values[psilocybin]
+            null_diff = null_values[placebo] - null_values[psilocybin]
+            observed["contrast_40hz"] = diff.mean(axis=0)
+            observed["contrast_40hz_t"] = _one_sample_t(diff)
+            distributions["contrast_40hz"] = null_diff.mean(axis=0)
+            distributions["contrast_40hz_t"] = _one_sample_t(null_diff)
+
+    table = shift_null_table(observed, distributions)
+    table.insert(0, "label", label)
+    for metric in (m for m in SHIFT_NULL_METRICS if m in observed):
+        for k in comp_indices:
+            row = table[(table.metric == metric) & (table.component == f"CC {k + 1}")]
+            logger.info(
+                f"[{label}] shift null {metric} CC {k + 1}: observed "
+                f"{row.observed.iloc[0]:.3g}, null {row.null_mean.iloc[0]:.3g} ± "
+                f"{row.null_sd.iloc[0]:.3g}, p = {row.p.iloc[0]:.3g}"
+            )
+
+    shift_dir = out_dir / SHIFT_NULL_SUBDIR
+    shift_dir.mkdir(parents=True, exist_ok=True)
+    table.to_csv(shift_dir / f"{prefix}corrca_shift_null.csv", index=False)
+    first_onsets = next(
+        (o for o in onsets.values() if o is not None and len(o) > 1), None
+    )
+    coherence = None
+    if first_onsets is not None:
+        period = float(np.median(np.diff(first_onsets)))
+        coherence = phase_coherence(shifts.reshape(len(shifts), -1), period)
+        extras["phase_coherence"] = coherence
+    save_npz_atomic(
+        shift_dir / f"{prefix}corrca_shift_null.npz",
+        shifts=shifts,
+        fit_rows=np.asarray(rows),
+        isc=null.isc,
+        rotations=null.rotations,
+        observed_isc=np.asarray(model.isc),
+        **extras,
+    )
+    plot_shift_null(
+        observed,
+        distributions,
+        table,
+        comp_indices,
+        SHIFT_NULL_METRICS,
+        label=label,
+        alignment_note=alignment_note,
+        save_path=shift_dir / f"{prefix}corrca_shift_null.png",
+    )
+    plt.close("all")
+    if coherence is not None:
+        plot_shift_null_coherence(
+            coherence,
+            null.isc,
+            model.isc,
+            comp_indices,
+            label=label,
+            save_path=shift_dir / f"{prefix}corrca_shift_null_coherence.png",
+        )
+        plt.close("all")
+    logger.info(
+        f"[{label}] shift null: {n_surrogates} shifted fit(s) of {len(rows)} "
+        f"recording(s)"
+        + ("" if segments is None else f", {len(segments)} segment(s) each")
+        + f", shifts >= {min_shift_s:g} s, written to {shift_dir}"
+    )
+    return table
 
 
 #: Subdirectory of a stage-06b fit's plot directory holding the influence products.
