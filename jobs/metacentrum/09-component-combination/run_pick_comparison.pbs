@@ -1,0 +1,185 @@
+#!/bin/bash
+#PBS -N PSILO_PICK_COMPARISON_09
+#PBS -l walltime=4:00:00
+#PBS -l select=1:ncpus=8:mem=300gb:scratch_local=100gb
+#PBS -m ae
+#PBS -j oe
+
+# ===========================================================================
+# run_pick_comparison.pbs
+#   Every way of picking a CorrCA mix, compared and tested on one footing:
+#   the 40 Hz value, the onset TF energy and the whole-recording TF energy, each
+#   picking on Placebo SNR or on Placebo - Psilocybin, binary or continuous.
+#   READ-ONLY. Stage 09 (scripts/run_pick_comparison.py)
+#
+# USAGE   (bash run_pick_comparison.pbs --help prints this block)
+#   qsub run_pick_comparison.pbs
+#       the tracks run at N_PCA=5: every space, both criteria, both kinds, window
+#       0-0.5 s, 40 Hz bin and 35-45 Hz tests, all 4096 relabellings
+#   qsub -v N_PCA=3 run_pick_comparison.pbs
+#       another component count
+#   qsub -v SPACES="40hz onset" run_pick_comparison.pbs
+#       without the whole-recording picks (most of the cost)
+#   qsub -v N_PERM=1000 run_pick_comparison.pbs
+#       1000 drawn relabellings instead of all 2^P (a quicker, Monte Carlo null)
+#   one job per run x PCA x space (outputs carry the space, so none overwrite);
+#   whole draws 1000 relabellings to fit 4 h on 8 cores:
+#     for RUN in tracks placebo_fit; do for N in 3 5; do for S in 40hz onset whole; do
+#       P=""; [ $S = whole ] && P=1000
+#       qsub -N PICK_${RUN}_${N}_${S} \
+#            -v RUNS=$RUN,N_PCA=$N,SPACES=$S,N_PERM=$P run_pick_comparison.pbs
+#     done; done; done
+#
+# PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
+#   RUNS     [tracks]            stage-06b runs, any of: tracks, separate,
+#                                placebo_fit, psilocybin_fit (approximate null)
+#   N_PCA    [5]                 the component count of the stores read
+#   BAND     []                  empty = broadband store; or a band token
+#   STIM     [0:0.5]             stimulus windows 'lo:hi' s: the onset maps and
+#                                the 40 Hz tests, one set of picks each
+#   SPACES   [40hz onset whole]  where the picks are made
+#   SIGNS    [both]              the binary mixes: both (+1/0/-1) or plus (+1/0)
+#   BIN      [0.2]               whole-recording bin width in seconds
+#   N_PERM   []                  empty = all 2^P relabellings; or a number drawn
+#   LOO      [1]                 1: the leave-one-out reads; 0: skip them
+#   N_JOBS   [ncpus]             worker processes; defaults to the CPUs allocated
+# END USAGE
+#
+# WHAT IT DOES
+#
+# scripts/run_pick_comparison.py, once per run in RUNS, on that run's full fit:
+#
+#   1. The K normalised CorrCA filters are read once at the 40 Hz selections
+#      (per-trial statistics) and once at every cache bin (the trial-mean onset
+#      maps of each window, the binned whole-recording maps). Any weighting's
+#      40 Hz value and maps follow exactly from these.
+#   2. Each procedure picks a mix: per space (40 Hz value / onset map / whole map),
+#      criterion (Placebo SNR / Pl - Ps; an energy, mean moderated t^2, on a map)
+#      and kind (binary sign vectors / continuous weights in [-1, 1]^K).
+#   3. Every pick is tested one-sided for Placebo > Psilocybin at 40 Hz. The null
+#      redoes every procedure, the continuous searches included, under every
+#      condition relabelling; leave-one-out reads each participant through the
+#      pick made without them.
+#   4. The comparison, the nulls, the 40 Hz and energy landscapes, the t maps and
+#      the drawn picks (topomaps, TF maps, trial courses) are plotted.
+#
+# Method and caveats: docs/analyses/09-component-combination/README.md.
+#
+# OUTPUT
+#   results/assr/pick_comparison__<variant>__<spectrum|band>__pca<N>[__<spaces>]
+#       {.csv,.npz}; __<spaces> (e.g. __40hz) only when SPACES is not all three
+#   plots/09-component-combination/<Join>_ASSR/<spectrum>/<variant>/pca_<N>/
+#       pick_comparison/[<spaces>/]<selection>/<window>/{pick_comparison,
+#           null_distributions,
+#           landscape_40hz, landscape_energy_{onset,whole},
+#           <space>__t_maps_{separation,snr}, <space>__mixed_{filter,pattern}_topomap,
+#           <space>__condition_mean_tf_maps{,_onset}, <space>__trial_course_by_*}.png
+#
+# RESOURCES
+#   Two cache passes as in run_tf_energy.pbs (one participant's bins at a time,
+#   ~2 GB); the component maps and the binary mixes' maps are ~2 GB and shared by
+#   the forked workers. The relabellings run in N_JOBS single-threaded workers, so
+#   every allocated core is used. Per relabelling, one core needs about 70 s at
+#   N_PCA=5 and one window, ~60 s of it the continuous whole-recording searches
+#   (~4 s for 40hz alone, ~12 s for onset). On 8 cores, all 4096 relabellings take:
+#   40hz ~0.5 h, onset ~2 h, whole ~9 h; so whole needs N_PERM=1000 (~2 h) to fit
+#   4 h. Add the cache passes; N_PCA=3 is cheaper. A second window adds ~15 s.
+# ===========================================================================
+
+# --help: print the USAGE block above and exit, without submitting or running
+# anything (bash <this job>.pbs --help).
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    sed -n '/^# USAGE/,/^# END USAGE/{/^# END USAGE/d;s/^# \{0,1\}//;p}' "$0"
+    exit 0
+fi
+
+set -e
+
+cleanup() {
+  echo "Running clean_scratch at $(date)"
+  clean_scratch
+}
+trap cleanup EXIT
+
+echo "Task started at $(date)"
+
+PROJECT_NAME="psilocybin-eeg"
+SERVER_LOCATION="praha1"
+DATADIR="/storage/$SERVER_LOCATION/home/$USER/$PROJECT_NAME"
+SIF_IMAGE="/storage/$SERVER_LOCATION/home/$USER/singularity-images/psilo_music_new.sif"
+
+N_JOBS="${N_JOBS:-${PBS_NCPUS:-32}}"
+export TMPDIR=$SCRATCHDIR
+# The main process projects with BLAS; the workers limit themselves to one thread.
+export OMP_NUM_THREADS=$N_JOBS OPENBLAS_NUM_THREADS=$N_JOBS MKL_NUM_THREADS=$N_JOBS
+
+test -n "$SCRATCHDIR" || {
+  echo >&2 "SCRATCHDIR is not set!"
+  exit 1
+}
+
+cd "$DATADIR" || {
+  echo >&2 "Failed to enter DATADIR"
+  exit 1
+}
+
+cd "$SCRATCHDIR"
+
+RUNS="${RUNS:-tracks}"
+N_PCA="${N_PCA:-5}"
+BAND="${BAND:-}"
+STIM="${STIM:-0:0.5}"
+SPACES="${SPACES:-40hz onset whole}"
+SIGNS="${SIGNS:-both}"
+BIN="${BIN:-0.2}"
+N_PERM="${N_PERM:-}"
+LOO="${LOO:-1}"
+echo "runs: $RUNS, PCA dimensions: $N_PCA, band: ${BAND:-broadband}, windows: $STIM, spaces: $SPACES, signs: $SIGNS, whole bins: ${BIN} s, relabellings: ${N_PERM:-all}, leave-one-out: $LOO, workers: $N_JOBS"
+
+# Exported for the container: the variables are read by the inner script from its
+# environment at run time rather than substituted here.
+for NAME in RUNS N_PCA BAND STIM SPACES SIGNS BIN N_PERM LOO N_JOBS; do
+    export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
+done
+
+cat << 'INNER' > run_inside.sh
+#!/bin/bash
+set -e
+source /opt/myproject/.venv/bin/activate
+
+DATA_DIR="/mnt/data/processed"
+
+EXTRA=()
+[[ -n "${BAND:-}" ]] && EXTRA+=(--band "$BAND")
+[[ -n "${N_PERM:-}" ]] && EXTRA+=(--n_permutations "$N_PERM")
+[[ "${LOO:-1}" == "0" ]] && EXTRA+=(--no_loo)
+
+echo "=== pick comparison: ${RUNS} at $(date) ==="
+python /mnt/scripts/run_pick_comparison.py \
+    --experiment assr \
+    --runs ${RUNS} \
+    --music_type ASSR \
+    --n_pca "${N_PCA}" \
+    --stimulus_intervals ${STIM} \
+    --halfwidths 0 5 \
+    --spaces ${SPACES} \
+    --signs "${SIGNS}" \
+    --whole_bin_s "${BIN}" \
+    --n_jobs "${N_JOBS}" \
+    "${EXTRA[@]}" \
+    --store_dir "$DATA_DIR" \
+    --wavelet_data_dir "$DATA_DIR" \
+    --results_dir /mnt/results/assr \
+    --save_dir /mnt/plots
+INNER
+
+chmod +x run_inside.sh
+
+echo "Running inside Singularity at $(date)"
+
+singularity exec --nv -B "$DATADIR":/mnt "$SIF_IMAGE" bash run_inside.sh || {
+    echo >&2 "Python script failed"
+    exit 1
+}
+
+echo "Task finished at $(date)"

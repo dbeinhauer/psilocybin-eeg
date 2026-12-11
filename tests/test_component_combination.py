@@ -140,3 +140,69 @@ def test_bad_input_is_refused():
         cc.selected_mix_test(np.zeros((8, 1), int), flips[::-1], *values)
     with pytest.raises(ValueError):
         cc.selected_mix_test(np.full((8, 1), M), flips, *values)
+
+
+# ---------------------------------------------------------------------------
+# Continuous weights
+# ---------------------------------------------------------------------------
+
+K, N, S = 3, 30, 40
+_BASE = np.arange(S) < 12
+_WINDOW = np.arange(S) >= 20
+
+
+def _trial_stats(seed: int, shift: np.ndarray | None = None) -> cc.TrialStatistics:
+    """P recordings of K noisy component trials, *shift* added in the window."""
+    rng = np.random.default_rng(seed)
+    contrasts, covariances = [], []
+    for _ in range(P):
+        trials = rng.normal(size=(K, N, S)) + rng.normal(size=(K, N, 1))
+        if shift is not None:
+            trials[..., _WINDOW] += shift[:, None, None]
+        by_window, cov = cc.trial_statistics(trials, _BASE, {"w": _WINDOW})
+        contrasts.append(by_window["w"])
+        covariances.append(cov)
+    return cc.TrialStatistics(np.stack(contrasts), np.stack(covariances))
+
+
+def test_trial_statistics_reproduce_the_baseline_normalised_value():
+    from src.analysis import assr_trials as at
+
+    rng = np.random.default_rng(3)
+    trials = rng.normal(size=(K, N, S)) + 2.0
+    weights = rng.normal(size=(4, K))
+    z = at.baseline_normalise(np.einsum("mk,kns->mns", weights, trials), _BASE)[0]
+    expected = np.median(z[..., _WINDOW].mean(axis=-1), axis=-1)
+    contrasts, cov = cc.trial_statistics(trials, _BASE, {"w": _WINDOW})
+    stats = cc.TrialStatistics(contrasts["w"][None], cov[None])
+    np.testing.assert_allclose(stats.values(weights)[0], expected, rtol=1e-10)
+    # Scale-free and odd in the weights.
+    np.testing.assert_allclose(stats.values(3.0 * weights), stats.values(weights))
+    np.testing.assert_allclose(stats.values(-weights), -stats.values(weights))
+
+
+@pytest.mark.parametrize("objective", list(cc.CONTINUOUS_OBJECTIVES))
+def test_continuous_optimum_is_no_worse_than_any_start(objective):
+    placebo, psilocybin = _trial_stats(5), _trial_stats(6)
+    signs = cc.with_negations(cc.enumerate_sign_vectors(K))[0]
+    fit = cc.optimise_weights(
+        placebo, psilocybin, objective, starts=signs, rng=np.random.default_rng(0)
+    )
+    pl, ps = placebo.values(signs), psilocybin.values(signs)
+    best_start = cc.objective_values(pl, ps, objective).mean(axis=0).max()
+    assert fit.score >= best_start - 1e-12
+    assert np.isclose(np.abs(fit.weights).max(), 1.0)
+    expected = fit.separation if objective == "separation" else fit.snr_placebo
+    assert np.isclose(fit.score, expected)
+
+
+def test_a_planted_direction_is_recovered():
+    direction = np.array([1.0, -0.5, 0.0])
+    placebo = _trial_stats(7, shift=0.8 * direction)
+    psilocybin = _trial_stats(8)
+    signs = cc.with_negations(cc.enumerate_sign_vectors(K))[0]
+    fit = cc.optimise_weights(
+        placebo, psilocybin, "separation", starts=signs, rng=np.random.default_rng(1)
+    )
+    cosine = fit.weights @ direction / np.linalg.norm(fit.weights)
+    assert cosine / np.linalg.norm(direction) > 0.9

@@ -24,6 +24,12 @@ Placebo − Psilocybin moderated t over the whole TF map of the stimulus window,
 frequency singled out; :func:`selected_mix_test` then tests the pick's 40 Hz value for
 Placebo > Psilocybin with the selection redone under every relabelling.
 
+The binary mixes are a few directions in the ``K``-dimensional space of weightings.
+:func:`optimise_weights` searches all of it, ``c ∈ [−1, 1]^K``, for the largest mean
+Placebo − Psilocybin or the largest mean Placebo response at 40 Hz, read exactly from
+per-trial statistics of the ``K`` components (:class:`TrialStatistics`): an in-sample
+ceiling to set the binary picks against.
+
 Picking the best of many mixes on the same participants inflates a plain test of the
 winner. Swapping the two conditions of a participant only exchanges that
 participant's two values, so the exact selection-aware null
@@ -36,11 +42,12 @@ All functions are pure (no I/O, no plotting) and never mutate their inputs.
 from __future__ import annotations
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 
 #: Above this many components the signed enumeration (``(3^K − 1) / 2`` mixes) gets
 #: expensive to read from the cache.
@@ -102,13 +109,22 @@ def enumerate_sign_vectors(n_components: int, *, signs: str = "both") -> np.ndar
     return np.asarray(vectors, dtype=np.int8)
 
 
-def subset_mean_filters(filters: np.ndarray, sign_vectors: np.ndarray) -> np.ndarray:
-    """``(M, C)`` mixed filters, the signed mean of each mix's member filters."""
-    sign_vectors = np.asarray(sign_vectors, dtype=float)
-    counts = np.count_nonzero(sign_vectors, axis=1)
-    if (counts == 0).any():
+def _l1_norms(weights: np.ndarray) -> np.ndarray:
+    norms = np.abs(weights).sum(axis=1)
+    if (norms == 0).any():
         raise ValueError("a sign vector has no member.")
-    return (sign_vectors @ np.asarray(filters, dtype=float)) / counts[:, None]
+    return norms
+
+
+def subset_mean_filters(filters: np.ndarray, sign_vectors: np.ndarray) -> np.ndarray:
+    """``(M, C)`` mixed filters, ``Σ_k c_k w_k / ‖c‖₁``.
+
+    For a sign vector this is the signed mean of its member filters; continuous
+    weights (:func:`optimise_weights`) give the matching weighted mean.
+    """
+    sign_vectors = np.asarray(sign_vectors, dtype=float)
+    norms = _l1_norms(sign_vectors)
+    return (sign_vectors @ np.asarray(filters, dtype=float)) / norms[:, None]
 
 
 def mix_patterns(
@@ -125,16 +141,22 @@ def mix_patterns(
     """
     sign_vectors = np.asarray(sign_vectors, dtype=float)
     weights = sign_vectors / np.asarray(scales, dtype=float)[None, :]
-    counts = np.count_nonzero(sign_vectors, axis=1)
-    return (weights @ np.asarray(patterns, dtype=float)) / counts[:, None]
+    return (weights @ np.asarray(patterns, dtype=float)) / _l1_norms(sign_vectors)[
+        :, None
+    ]
 
 
-def mix_label(sign_vector: Sequence[int], prefix: str = "CC") -> str:
-    """``"+CC 1 −CC 3"``: the members of a mix with their signs."""
+def mix_label(sign_vector: Sequence[float], prefix: str = "CC") -> str:
+    """``"+CC 1 −CC 3"``: the members of a mix with their signs.
+
+    Weights other than ``{−1, 0, +1}`` are written out: ``"+1.00 CC 1 −0.42 CC 3"``.
+    """
+    weights = np.asarray(sign_vector, dtype=float)
+    binary = bool(np.isin(weights, (-1.0, 0.0, 1.0)).all())
     return " ".join(
-        f"{'+' if s > 0 else '−'}{prefix} {k + 1}"
-        for k, s in enumerate(sign_vector)
-        if s != 0
+        f"{'+' if w > 0 else '−'}{'' if binary else f'{abs(w):.2f} '}{prefix} {k + 1}"
+        for k, w in enumerate(weights)
+        if w != 0
     )
 
 
@@ -374,7 +396,7 @@ _MAX_ENERGY_BLOCK: int = 64
 def mix_sources(component_sources: np.ndarray, sign_vectors: np.ndarray) -> np.ndarray:
     """Every mix's output from the single normalised filters' outputs.
 
-    A filter is linear, so the output of ``v_s = Σ s_k w_k / ‖s‖₀`` is the same signed
+    A filter is linear, so the output of ``v_s = Σ s_k w_k / ‖s‖₁`` is the same signed
     mean of the components' outputs — :func:`subset_mean_filters` applied to signals.
     The components are read once, however many mixes there are.
 
@@ -383,15 +405,15 @@ def mix_sources(component_sources: np.ndarray, sign_vectors: np.ndarray) -> np.n
     :return: ``(M, ...)``.
     """
     sign_vectors = np.asarray(sign_vectors, dtype=float)
-    counts = np.count_nonzero(sign_vectors, axis=1)
-    if (counts == 0).any():
-        raise ValueError("a sign vector has no member.")
     sources = np.asarray(component_sources)
-    weights = (sign_vectors / counts[:, None]).astype(sources.dtype, copy=False)
+    weights = (sign_vectors / _l1_norms(sign_vectors)[:, None]).astype(
+        sources.dtype, copy=False
+    )
     return np.tensordot(weights, sources, axes=(1, 0))
 
 
-def _t_from_sums(total: np.ndarray, sum_sq: np.ndarray, n: int) -> np.ndarray:
+def t_from_sums(total: np.ndarray, sum_sq: np.ndarray, n: int) -> np.ndarray:
+    """One-sample t from the sum and sum of squares of *n* values (0 at no spread)."""
     mean = total / n
     var = np.maximum(sum_sq - n * mean**2, 0.0) / (n - 1)
     out = np.zeros_like(mean)
@@ -399,7 +421,7 @@ def _t_from_sums(total: np.ndarray, sum_sq: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
-def _moderated_t_from_sums(total: np.ndarray, sum_sq: np.ndarray, n: int) -> np.ndarray:
+def moderated_t_from_sums(total: np.ndarray, sum_sq: np.ndarray, n: int) -> np.ndarray:
     """Paired t with each pixel's variance shrunk toward the median of its map.
 
     The last axis holds one map's pixels. Swapping a participant's conditions negates
@@ -431,7 +453,7 @@ def moderated_t(differences: np.ndarray) -> np.ndarray:
         raise ValueError(f"need (P >= 2, ..., F, W) differences; got {d.shape}.")
     n = d.shape[0]
     flat = d.reshape(n, *d.shape[1:-2], -1)
-    t = _moderated_t_from_sums(flat.sum(axis=0), (flat**2).sum(axis=0), n)
+    t = moderated_t_from_sums(flat.sum(axis=0), (flat**2).sum(axis=0), n)
     return t.reshape(d.shape[1:])
 
 
@@ -505,7 +527,7 @@ def tf_energy_scores(
 
     d = (placebo - psilocybin).reshape(n_participants, n_mixes, -1)
     sum_sq = np.einsum("pmx,pmx->mx", d, d)
-    t_obs = _moderated_t_from_sums(d.sum(axis=0), sum_sq, n_participants)
+    t_obs = moderated_t_from_sums(d.sum(axis=0), sum_sq, n_participants)
     energy = t_obs**2
     score = energy.mean(axis=-1)
     order = np.argsort(-score, kind="stable")
@@ -522,7 +544,7 @@ def tf_energy_scores(
         block = max(1, min(_MAX_ENERGY_BLOCK, _ENERGY_BLOCK_VALUES // d[0].size))
         for start in range(0, signs.shape[0], block):
             s = signs[start : start + block]
-            t = _moderated_t_from_sums(
+            t = moderated_t_from_sums(
                 np.tensordot(s, d, axes=(1, 0)), sum_sq, n_participants
             )
             relabelled = (t**2).mean(axis=-1)
@@ -639,7 +661,7 @@ def selected_mix_test(
     pooled = 0.5 * (placebo + psilocybin) * orientation
     sum_sq = (d**2).sum(axis=0)
     signs = 1.0 - 2.0 * flips.astype(float)
-    t_null = _t_from_sums(
+    t_null = t_from_sums(
         np.einsum("np,pnr->nr", signs, d[:, top]), sum_sq[top], n_participants
     )
     t_obs = t_null[0]
@@ -647,11 +669,11 @@ def selected_mix_test(
     return SelectedMixTest(
         orientation=orientation,
         pooled=pooled.mean(axis=0),
-        pooled_t=_t_from_sums(
+        pooled_t=t_from_sums(
             pooled.sum(axis=0), (pooled**2).sum(axis=0), n_participants
         ),
         mean_diff=d.mean(axis=0),
-        t=_t_from_sums(d.sum(axis=0), sum_sq, n_participants),
+        t=t_from_sums(d.sum(axis=0), sum_sq, n_participants),
         t_null=t_null,
         p=np.mean(t_null >= (t_obs - tol)[None, :], axis=0),
     )
@@ -699,3 +721,331 @@ def tf_energy_table(
             "rank": rank,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Continuous weights: the ceiling of two 40 Hz objectives
+# ---------------------------------------------------------------------------
+
+#: Random directions screened before the local search of :func:`optimise_weights`.
+CONTINUOUS_RANDOM: int = 2000
+#: The best this many screened directions are refined by Nelder–Mead.
+CONTINUOUS_REFINE: int = 8
+#: Directions scored at once by :func:`optimise_weights`, which bounds its memory.
+_SCREEN_BLOCK: int = 512
+
+
+def trial_statistics(
+    trials: np.ndarray,
+    baseline_mask: np.ndarray,
+    windows: dict[str, np.ndarray],
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    """One recording's trials through ``K`` filters, reduced to what the value of any
+    weighting of them needs (:class:`TrialStatistics`).
+
+    :param trials: ``(K, N, S)`` trials of the ``K`` filters' outputs.
+    :param baseline_mask: ``(S,)`` the pre-stimulus samples.
+    :param windows: Window label → ``(S,)`` samples averaged per trial.
+    :return: ``(contrasts, covariance)``: per window ``(N, K)`` each trial's window
+        mean minus its baseline mean, and ``(K, K)`` the baseline covariance
+        (``ddof = 1``) averaged over trials.
+    :raises ValueError: If the baseline holds fewer than two samples.
+    """
+    trials = np.asarray(trials, dtype=float)
+    mask = np.asarray(baseline_mask, dtype=bool)
+    n_base = int(mask.sum())
+    if trials.ndim != 3 or n_base < 2:
+        raise ValueError(
+            f"need (K, N, S) trials and >= 2 baseline samples; got {trials.shape} "
+            f"and {n_base}."
+        )
+    base = trials[..., mask]
+    base_mean = base.mean(axis=-1)  # (K, N)
+    centred = base - base_mean[..., None]
+    covariance = np.einsum("knb,lnb->kl", centred, centred) / (
+        trials.shape[1] * (n_base - 1)
+    )
+    contrasts = {
+        label: (trials[..., np.asarray(w, dtype=bool)].mean(axis=-1) - base_mean).T
+        for label, w in windows.items()
+    }
+    return contrasts, covariance
+
+
+@dataclass(frozen=True)
+class TrialStatistics:
+    """One condition's trials through the ``K`` normalised filters, one cell.
+
+    A weighting ``c`` reads participant *p*'s trial *n* as ``cᵀ x_pn(t)``. The grid's
+    value subtracts each trial's own baseline mean, divides by the baseline SD pooled
+    over the recording's trials (``at.baseline_normalise``) and takes the median over
+    trials of the window mean, so::
+
+        value_p(c) = median_n (cᵀ d_pn) / sqrt(cᵀ Σ_p c)
+
+    with ``d_pn`` the window mean minus the baseline mean and ``Σ_p`` the baseline
+    covariance averaged over trials. The value is exact for any ``c``, odd in it, and
+    unchanged by its scale.
+    """
+
+    #: ``(P, N, K)`` per participant and trial, window mean minus baseline mean.
+    contrasts: np.ndarray
+    #: ``(P, K, K)`` per participant, the trial-averaged baseline covariance.
+    covariance: np.ndarray
+
+    def values(self, weights: np.ndarray) -> np.ndarray:
+        """``(P, M)`` every participant's value through each row of *weights*."""
+        weights = np.atleast_2d(np.asarray(weights, dtype=float))
+        numerator = np.median(self.contrasts @ weights.T, axis=1)
+        variance = np.einsum("mk,pkl,ml->pm", weights, self.covariance, weights)
+        out = np.full(numerator.shape, np.nan)
+        np.divide(numerator, np.sqrt(variance), out=out, where=variance > 0)
+        return out
+
+    def subset(self, keep: np.ndarray) -> TrialStatistics:
+        """The same statistics for the participants *keep* selects."""
+        return TrialStatistics(self.contrasts[keep], self.covariance[keep])
+
+
+#: Objectives of the continuous search: name → (weight of ``mean(Pl − Ps)``, weight of
+#: ``mean(Pl)``). ``separation`` is the condition contrast alone, ``snr`` the Placebo
+#: 40 Hz response alone.
+CONTINUOUS_OBJECTIVES: dict[str, tuple[float, float]] = {
+    "separation": (1.0, 0.0),
+    "snr": (0.0, 1.0),
+}
+
+
+def objective_values(
+    placebo: np.ndarray, psilocybin: np.ndarray, objective: str
+) -> np.ndarray:
+    """Each participant's contribution to *objective*: ``Pl − Ps`` or ``Pl``.
+
+    :param placebo: Per-participant values, any shape; *psilocybin* the same.
+    :raises ValueError: If *objective* is not in :data:`CONTINUOUS_OBJECTIVES`.
+    """
+    if objective not in CONTINUOUS_OBJECTIVES:
+        raise ValueError(
+            f"objective must be one of {list(CONTINUOUS_OBJECTIVES)}; got {objective!r}."
+        )
+    a, b = CONTINUOUS_OBJECTIVES[objective]
+    placebo = np.asarray(placebo, dtype=float)
+    return a * (placebo - np.asarray(psilocybin, dtype=float)) + b * placebo
+
+
+def _batch_scores(
+    placebo: TrialStatistics,
+    psilocybin: TrialStatistics,
+    objective: str,
+    weights: np.ndarray,
+) -> np.ndarray:
+    score = objective_values(
+        placebo.values(weights), psilocybin.values(weights), objective
+    ).mean(axis=0)
+    return np.where(np.isfinite(score), score, -np.inf)
+
+
+def maximise_direction(
+    score: Callable[[np.ndarray], np.ndarray],
+    candidates: np.ndarray,
+    *,
+    n_refine: int,
+    maxiter_per_component: int = 400,
+    block: int = _SCREEN_BLOCK,
+) -> tuple[np.ndarray, float]:
+    """The direction with the highest *score*: screen the candidates, then refine the
+    best *n_refine* by Nelder–Mead.
+
+    Every candidate is eligible, so the result never scores below the best of them.
+    The same candidates and budget give the same search on any data, which a
+    selection-aware null needs: it must redo exactly this procedure under every
+    relabelling.
+
+    :param score: ``(M, K)`` directions → ``(M,)`` scores, unchanged by a direction's
+        scale; a non-finite score counts as ``−inf``.
+    :param candidates: ``(M0, K)`` directions to screen.
+    :param block: Candidates scored at once, which bounds the memory.
+    :return: ``(weights, score)``, the weights scaled so the largest ``|c_k|`` is 1.
+    :raises ValueError: If no candidate has a finite score.
+    """
+    candidates = np.asarray(candidates, dtype=float)
+    candidates = candidates / np.linalg.norm(candidates, axis=1, keepdims=True)
+    n_components = candidates.shape[1]
+
+    def finite(values: np.ndarray) -> np.ndarray:
+        values = np.asarray(values, dtype=float)
+        return np.where(np.isfinite(values), values, -np.inf)
+
+    scores = np.concatenate(
+        [
+            finite(score(candidates[i : i + block]))
+            for i in range(0, len(candidates), block)
+        ]
+    )
+    if not np.isfinite(scores).any():
+        raise ValueError("no direction has a finite score.")
+    best_u, best = candidates[int(np.argmax(scores))], float(scores.max())
+
+    def loss(u: np.ndarray) -> float:
+        # The score is scale-free; the penalty pins ‖u‖ near 1 so the simplex does
+        # not wander along the flat radial direction.
+        value = finite(score(u[None, :]))[0]
+        return float(-value + (u @ u - 1.0) ** 2) if np.isfinite(value) else np.inf
+
+    for i in np.argsort(-scores, kind="stable")[:n_refine]:
+        if not np.isfinite(scores[i]):
+            break
+        fit = minimize(
+            loss,
+            candidates[i],
+            method="Nelder-Mead",
+            options={
+                "xatol": 1e-6,
+                "fatol": 1e-10,
+                "maxiter": maxiter_per_component * n_components,
+                "adaptive": n_components > 4,
+            },
+        )
+        u = fit.x / np.linalg.norm(fit.x)
+        value = float(finite(score(u[None, :]))[0])
+        if value > best:
+            best_u, best = u, value
+    return best_u / np.abs(best_u).max(), best
+
+
+@dataclass(frozen=True)
+class ContinuousOptimum:
+    """:func:`optimise_weights`' result."""
+
+    objective: str
+    #: ``(K,)`` the weights, scaled so the largest ``|c_k|`` is 1.
+    weights: np.ndarray
+    #: The objective's value: ``separation`` or ``snr_placebo``.
+    score: float
+    separation: float
+    snr_placebo: float
+    snr_psilocybin: float
+    #: ``(P,)`` each participant's value through the weights, per condition.
+    placebo: np.ndarray
+    psilocybin: np.ndarray
+
+
+def optimise_weights(
+    placebo: TrialStatistics,
+    psilocybin: TrialStatistics,
+    objective: str,
+    *,
+    starts: np.ndarray,
+    rng: np.random.Generator | None = None,
+    n_random: int = CONTINUOUS_RANDOM,
+    n_refine: int = CONTINUOUS_REFINE,
+) -> ContinuousOptimum:
+    """The weights ``c ∈ [−1, 1]^K`` that maximise one 40 Hz objective.
+
+    ``separation`` maximises ``mean(Pl − Ps)``, ``snr`` maximises ``mean(Pl)``
+    (:data:`CONTINUOUS_OBJECTIVES`); each value is read exactly through
+    :class:`TrialStatistics`. A value does not change with the scale of ``c``, so the
+    box only fixes the reported scale; the search runs over directions. The *starts*
+    (e.g. every sign vector, both signs) and *n_random* random directions are scored;
+    the best *n_refine* are refined by Nelder–Mead. Every start is a candidate, so the
+    optimum never scores below the best of them.
+
+    The search is non-convex (a sum of ratios, a median over trials) and the result
+    is the best found, not a proven global maximum. It is chosen and scored on the
+    same participants: an in-sample ceiling, not a test.
+
+    :param starts: ``(M0, K)`` directions always scored and eligible for refinement.
+    :raises ValueError: On an unknown *objective*, or if no direction has a finite
+        score.
+    """
+    if objective not in CONTINUOUS_OBJECTIVES:
+        raise ValueError(
+            f"objective must be one of {list(CONTINUOUS_OBJECTIVES)}; got {objective!r}."
+        )
+    rng = np.random.default_rng() if rng is None else rng
+    starts = np.asarray(starts, dtype=float)
+    candidates = np.concatenate(
+        [starts, rng.normal(size=(n_random, starts.shape[1]))], axis=0
+    )
+    weights, _ = maximise_direction(
+        lambda w: _batch_scores(placebo, psilocybin, objective, w),
+        candidates,
+        n_refine=n_refine,
+    )
+    pl = placebo.values(weights)[:, 0]
+    ps = psilocybin.values(weights)[:, 0]
+    return ContinuousOptimum(
+        objective=objective,
+        weights=weights,
+        score=float(objective_values(pl, ps, objective).mean()),
+        separation=float((pl - ps).mean()),
+        snr_placebo=float(pl.mean()),
+        snr_psilocybin=float(ps.mean()),
+        placebo=pl,
+        psilocybin=ps,
+    )
+
+
+def continuous_leave_one_out(
+    placebo: TrialStatistics,
+    psilocybin: TrialStatistics,
+    objective: str,
+    *,
+    starts: np.ndarray,
+    rng: np.random.Generator | None = None,
+    n_random: int = CONTINUOUS_RANDOM // 4,
+    n_refine: int = CONTINUOUS_REFINE // 2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Optimise the weights without each participant, then read that participant.
+
+    :return: ``(weights, held_out)`` — ``(P, K)`` the weights found without
+        participant *p*, and ``(P,)`` *p*'s objective value through them
+        (:func:`objective_values`: ``Pl − Ps`` or ``Pl``).
+    """
+    n_participants = placebo.contrasts.shape[0]
+    if n_participants < 3:
+        raise ValueError("leave-one-out needs at least three participants.")
+    weights = np.empty((n_participants, starts.shape[1]))
+    held_out = np.empty(n_participants)
+    for p in range(n_participants):
+        keep = np.arange(n_participants) != p
+        fit = optimise_weights(
+            placebo.subset(keep),
+            psilocybin.subset(keep),
+            objective,
+            starts=starts,
+            rng=rng,
+            n_random=n_random,
+            n_refine=n_refine,
+        )
+        weights[p] = fit.weights
+        only = np.array([p])
+        held_out[p] = objective_values(
+            placebo.subset(only).values(fit.weights)[0, 0],
+            psilocybin.subset(only).values(fit.weights)[0, 0],
+            objective,
+        )
+    return weights, held_out
+
+
+def binary_leave_one_out(
+    placebo: np.ndarray, psilocybin: np.ndarray, objective: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """:func:`continuous_leave_one_out` for the enumerated mixes.
+
+    :param placebo: ``(P, M)`` per-participant values of every mix.
+    :return: ``(choices, held_out)`` — ``(P,)`` the mix with the best mean objective
+        without participant *p*, and *p*'s objective value through it.
+    """
+    placebo = np.asarray(placebo, dtype=float)
+    psilocybin = np.asarray(psilocybin, dtype=float)
+    _validate_pair(placebo, psilocybin)
+    per_participant = objective_values(placebo, psilocybin, objective)
+    n_participants = placebo.shape[0]
+    if n_participants < 2:
+        raise ValueError("leave-one-out needs at least two participants.")
+    choices = np.empty(n_participants, dtype=int)
+    for p in range(n_participants):
+        keep = np.arange(n_participants) != p
+        choices[p] = int(np.argmax(per_participant[keep].mean(axis=0)))
+    return choices, per_participant[np.arange(n_participants), choices]

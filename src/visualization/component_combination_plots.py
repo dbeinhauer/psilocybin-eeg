@@ -21,6 +21,7 @@ from src.visualization.iva_quality_plots import safe_vlim, save_fig
 _PLUS_COLOR = "#0072B2"
 _MINUS_COLOR = "#D55E00"
 _BEST_COLOR = "#B8860B"
+_CONTINUOUS_COLOR = "#CC79A7"
 
 
 def plot_mix_landscape(
@@ -32,6 +33,7 @@ def plot_mix_landscape(
     xlabel: str = "mean Placebo 40 Hz value (pre-stimulus SD)",
     ylabel: str = "mean Placebo − Psilocybin (pre-stimulus SD)",
     title: str,
+    points: Optional[Mapping[str, tuple[float, float]]] = None,
     save_path: Optional[Path] = None,
 ):
     """Every mix as a point, *x* against *y*; the single components ringed and named.
@@ -45,11 +47,13 @@ def plot_mix_landscape(
         *y* (e.g. one ``λ``'s rows of
         :func:`~src.analysis.component_combination.mix_table`).
     :param best: A label (e.g. ``"λ=0"``) → the ``mix`` it picked, drawn as a star.
+    :param points: A label → an ``(x, y)`` not in *table*, drawn as a diamond: e.g.
+        the continuous-weight optimum, so the binary picks read against that ceiling.
     """
     by_mix = table.drop_duplicates("mix").set_index("mix")
     fig, ax = plt.subplots(figsize=(7.2, 5.6), layout="constrained")
     sizes = by_mix["n_members"].to_numpy()
-    points = ax.scatter(
+    cloud = ax.scatter(
         by_mix[x],
         by_mix[y],
         c=sizes,
@@ -58,7 +62,7 @@ def plot_mix_landscape(
         alpha=0.75,
         lw=0,
     )
-    fig.colorbar(points, ax=ax, label="components in the mix")
+    fig.colorbar(cloud, ax=ax, label="components in the mix")
     singles = by_mix[by_mix["n_members"] == 1]
     ax.scatter(
         singles[x],
@@ -100,6 +104,28 @@ def plot_mix_landscape(
             fontsize=8.5,
             fontweight="bold",
         )
+    for label, (px, py) in (points or {}).items():
+        ax.scatter(
+            px,
+            py,
+            marker="D",
+            s=90,
+            color=_CONTINUOUS_COLOR,
+            edgecolor="black",
+            lw=0.8,
+            zorder=6,
+        )
+        ax.annotate(
+            label,
+            (px, py),
+            xytext=(8, -12),
+            textcoords="offset points",
+            fontsize=8.5,
+            fontweight="bold",
+            color="#8B3A6B",
+        )
+    if points:
+        ax.margins(0.1)
     ax.axhline(0.0, color="0.5", lw=0.8)
     ax.axvline(0.0, color="0.5", lw=0.8)
     ax.set_xlabel(xlabel)
@@ -120,7 +146,8 @@ def plot_mix_membership(
 ):
     """Which components, with which sign, make up each drawn mix.
 
-    :param sign_vectors: ``(n, K)`` in ``{−1, 0, +1}``.
+    :param sign_vectors: ``(n, K)`` in ``{−1, 0, +1}``, or continuous weights in
+        ``[−1, 1]``, whose rows are written out as numbers.
     :param scores: ``(n,)`` each mix's score, shown beside its row.
     """
     sign_vectors = np.asarray(sign_vectors, dtype=float)
@@ -130,17 +157,21 @@ def plot_mix_membership(
     )
     ax.imshow(sign_vectors, cmap="RdBu_r", vmin=-1.6, vmax=1.6, aspect="auto")
     for i in range(n_mix):
+        binary = bool(np.isin(sign_vectors[i], (-1.0, 0.0, 1.0)).all())
         for k in range(n_comp):
-            if sign_vectors[i, k]:
-                ax.text(
-                    k,
-                    i,
-                    "+" if sign_vectors[i, k] > 0 else "−",
-                    ha="center",
-                    va="center",
-                    fontsize=11,
-                    fontweight="bold",
-                )
+            weight = sign_vectors[i, k]
+            if binary and not weight:
+                continue
+            sign = "+" if weight >= 0 else "−"
+            ax.text(
+                k,
+                i,
+                sign if binary else f"{sign}{abs(weight):.2f}",
+                ha="center",
+                va="center",
+                fontsize=11 if binary else 8.5,
+                fontweight="bold",
+            )
     ax.set_xticks(range(n_comp), component_names, rotation=45, ha="right")
     ax.set_yticks(
         range(n_mix), [f"{name}  ({s:+.3f})" for name, s in zip(mix_names, scores)]
@@ -379,6 +410,135 @@ def plot_paired_values(
             f"{name}\n{int(up.sum())}/{up.size} Pl > Ps, p = {p:.4f}", fontsize=9
         )
     axes[0].set_ylabel(value_label)
+    fig.suptitle(title, fontsize=10.5)
+    save_fig(fig, save_path)
+    return fig
+
+
+#: Colours of the two criteria in the pick comparison.
+_CRITERION_COLORS = {"separation": _PLUS_COLOR, "snr": _MINUS_COLOR}
+#: Markers of the two kinds of pick.
+_KIND_MARKERS = {"binary": "s", "continuous": "D"}
+
+
+def plot_pick_comparison(
+    table: pd.DataFrame,
+    *,
+    alpha: float = 0.05,
+    title: str,
+    save_path: Optional[Path] = None,
+):
+    """Every pick of one test cell side by side: its Placebo response, its
+    Placebo − Psilocybin and its selection-aware p.
+
+    Filled markers are in-sample; open ones the leave-one-out reads (each participant
+    through the pick made without them), when the table has them.
+
+    :param table: One row per pick with ``label``, ``criterion``, ``kind``,
+        ``placebo40``, ``separation40``, ``p_joint`` and optionally
+        ``loo_placebo40`` and ``loo_separation40``.
+    """
+    rows = table.reset_index(drop=True)
+    y = np.arange(len(rows))[::-1]
+    fig, axes = plt.subplots(
+        1,
+        3,
+        figsize=(14.0, 1.2 + 0.42 * len(rows)),
+        layout="constrained",
+        sharey=True,
+        gridspec_kw={"width_ratios": [1, 1, 0.8]},
+    )
+    panels = (
+        ("placebo40", "loo_placebo40", "mean Placebo 40 Hz (pre-stimulus SD)"),
+        ("separation40", "loo_separation40", "mean Placebo − Psilocybin, 40 Hz"),
+    )
+    for ax, (column, loo_column, xlabel) in zip(axes, panels):
+        for yi, (_, row) in zip(y, rows.iterrows()):
+            color = _CRITERION_COLORS.get(row["criterion"], "0.3")
+            marker = _KIND_MARKERS.get(row["kind"], "o")
+            ax.scatter(row[column], yi, color=color, marker=marker, s=60, zorder=3)
+            if loo_column in rows and np.isfinite(row[loo_column]):
+                ax.scatter(
+                    row[loo_column],
+                    yi,
+                    facecolor="none",
+                    edgecolor=color,
+                    marker=marker,
+                    s=60,
+                    lw=1.3,
+                    zorder=3,
+                )
+                ax.plot([row[column], row[loo_column]], [yi, yi], color=color, lw=0.8)
+        ax.axvline(0.0, color="0.5", lw=0.8)
+        ax.set_xlabel(xlabel)
+        ax.grid(axis="y", color="0.92")
+    p = rows["p_joint"].to_numpy(dtype=float)
+    right = axes[2]
+    finite = np.isfinite(p)
+    right.barh(
+        y[finite],
+        -np.log10(p[finite]),
+        color=[_CRITERION_COLORS.get(c, "0.3") for c in rows["criterion"][finite]],
+        height=0.6,
+    )
+    for yi, value in zip(y[finite], p[finite]):
+        right.annotate(
+            f"{value:.4f}",
+            (-np.log10(value), yi),
+            xytext=(4, -3),
+            textcoords="offset points",
+            fontsize=8,
+        )
+    right.axvline(-np.log10(alpha), color="0.3", lw=0.9, ls="--")
+    right.set_xlabel("−log10 selection-aware p (Pl > Ps, 40 Hz)")
+    axes[0].set_yticks(y, rows["label"])
+    handles = [
+        plt.Line2D([], [], color=c, marker="o", ls="", label=f"picked on {k}")
+        for k, c in _CRITERION_COLORS.items()
+    ] + [
+        plt.Line2D([], [], color="0.3", marker=m, ls="", label=k)
+        for k, m in _KIND_MARKERS.items()
+    ]
+    handles.append(
+        plt.Line2D(
+            [], [], color="0.3", marker="o", mfc="none", ls="", label="held out (LOO)"
+        )
+    )
+    fig.legend(handles=handles, loc="outside lower center", ncol=5, fontsize=8.5)
+    fig.suptitle(title, fontsize=10.5)
+    save_fig(fig, save_path)
+    return fig
+
+
+def plot_null_grid(
+    nulls: Sequence[tuple[str, np.ndarray, float]],
+    *,
+    xlabel: str = "40 Hz paired t, Pl − Ps",
+    title: str,
+    save_path: Optional[Path] = None,
+):
+    """One selection-aware null per pick: each relabelling's own pick, its tested t.
+
+    :param nulls: ``(label, t_null, p)`` per pick; ``t_null[0]`` is the observed t.
+    """
+    n = len(nulls)
+    n_cols = min(4, max(1, n))
+    n_rows = int(np.ceil(n / n_cols))
+    fig, axes = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(3.4 * n_cols, 2.6 * n_rows),
+        layout="constrained",
+        squeeze=False,
+    )
+    for ax, (label, t_null, p) in zip(axes.flat, nulls):
+        t_null = np.asarray(t_null, dtype=float)
+        ax.hist(t_null, bins=min(50, max(10, t_null.size // 40)), color="0.75", lw=0)
+        ax.axvline(t_null[0], color=_BEST_COLOR, lw=2.2)
+        ax.set_title(f"{label}\nt = {t_null[0]:+.2f}, p = {p:.4f}", fontsize=8.5)
+        ax.set_xlabel(xlabel, fontsize=8)
+    for ax in list(axes.flat)[n:]:
+        ax.set_visible(False)
     fig.suptitle(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig

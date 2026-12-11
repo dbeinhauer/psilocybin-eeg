@@ -61,6 +61,19 @@ t_maps, mix_landscape, mix_landscape_snr40, paired_values, selection_null,
 leave_one_out, mix_membership, trial_course_by_{source,participant},
 mixed_{filter,pattern}_topomap, condition_mean_tf_maps{,_onset}).
 
+**The continuous-weight ceiling** (both criteria; ``--no_continuous`` skips it): per
+selection and window, the weights ``c ∈ [−1, 1]^K`` that maximise the mean Placebo −
+Psilocybin (``separation``) and, separately, the mean Placebo value (``snr``), found
+over every direction rather than the binary ones (``--continuous_objectives``). A
+value is exact for any ``c`` from the K components' per-trial statistics (one extra
+cache pass), so the search needs no further reads. It is an in-sample ceiling; with
+the null on, leave-one-out reads both it and the binary pick out of sample. Each
+optimum is a diamond on the 40 Hz landscape (``mix_landscape`` for snr40,
+``mix_landscape_snr40`` for tf_energy) and is drawn beside the best binary mix of the
+same objective as ``continuous__<objective>__*`` (membership, trial courses, filter /
+pattern topomaps, TF maps). Table:
+``component_combination_continuous__<variant>__<spectrum>__pca<N>.csv``.
+
 Outputs::
 
     results/<experiment>/component_combination__<variant>__<spectrum>__pca<N>.csv
@@ -131,10 +144,13 @@ from src.analysis import iva_quality  # noqa: E402
 from src.analysis.assr_variants import (  # noqa: E402
     project_condition,
     replicate_snr_values,
+    store_channel_index,
+    zscore_time,
 )
 from src.analysis.iva_condition_comparison import (  # noqa: E402
     stack_conditions_on_subject_axis,
 )
+from src.analysis.wavelet_ica import log10_power  # noqa: E402
 from src.definitions.constants import AssrEpoch, ProjectPaths  # noqa: E402
 from src.definitions.fields import (  # noqa: E402
     REAL_CONDITIONS,
@@ -154,7 +170,11 @@ from src.io.loading import (  # noqa: E402
     concatenated_dir as _concatenated_dir,
 )
 from src.io.saving import save_npz_atomic  # noqa: E402
-from src.io.wavelet_store import find_wavelet_set, wavelet_label_dir  # noqa: E402
+from src.io.wavelet_store import (  # noqa: E402
+    find_wavelet_set,
+    iter_wavelet_subjects,
+    wavelet_label_dir,
+)
 from src.visualization import component_combination_plots as ccp  # noqa: E402
 from src.visualization.assr_snr_plots import (  # noqa: E402
     plot_courses,
@@ -197,6 +217,11 @@ _TF_MAPS_MAX_GB = 24.0
 #: ``--selection_span`` choices: rank on the onset-locked window maps, or on the whole
 #: recording's map with no stimulus information.
 SELECTION_SPANS = ("onset", "whole")
+#: ``--continuous_objectives`` entry → its label in logs, legends and titles.
+_OBJECTIVE_LABELS = {"separation": "max Pl−Ps", "snr": "max Placebo SNR"}
+#: The first this many mixes are re-read from the continuous step's trial statistics
+#: and compared with the cache pass.
+_CONTINUOUS_CHECK = 512
 
 
 def _optional_float(text: str) -> float | None:
@@ -341,6 +366,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Draw this many relabellings instead of all 2^P (large cohorts); both "
         "criteria.",
     )
+    analysis.add_argument(
+        "--no_continuous",
+        action="store_true",
+        help="Skip the continuous-weight ceiling: the weights c in [-1, 1]^K that "
+        "maximise each --continuous_objectives entry, marked on the 40 Hz landscape "
+        "and drawn beside the best binary mix.",
+    )
+    analysis.add_argument(
+        "--continuous_objectives",
+        nargs="+",
+        default=list(cc.CONTINUOUS_OBJECTIVES),
+        choices=list(cc.CONTINUOUS_OBJECTIVES),
+        help="separation: maximise mean(Placebo - Psilocybin) at 40 Hz; snr: "
+        "maximise the mean Placebo 40 Hz value. Independent of --lambdas.",
+    )
     analysis.add_argument("--seed", type=int, default=0)
 
     output = parser.add_argument_group("output")
@@ -446,14 +486,18 @@ def _grid_values_check(
     )
 
 
-def run_store(
+def build_store_context(
     args: argparse.Namespace,
     variant: IvaVariants,
     store_condition: ConditionVariants,
     *,
     log_power: bool,
-) -> None:
-    """Enumerate, read, rank, test and draw the mixes of one stage-06b store."""
+) -> _StoreContext | None:
+    """Steps 1–3 for one stage-06b store: its filters and mixes, the paired cohort,
+    the frequency selections and the trial geometry; ``None`` if the store is absent.
+
+    Shared with ``run_pick_comparison.py``, which reads the same store the same way.
+    """
     experiment = ExperimentNames(args.experiment)
     music_type = MusicTypeVariants(args.music_type)
     coordinate_system = CoordinateSystems(args.coordinate_system)
@@ -473,7 +517,7 @@ def run_store(
         )
     except FileNotFoundError as exc:
         _logger.warning(f"no {variant.value} store to read ({exc}); skipped.")
-        return
+        return None
     _logger.info(f"loaded {results.path}")
     if "corrca_filters" not in results.extras:
         raise ValueError(f"{results.path} holds no 'corrca_filters' (not a 06b store).")
@@ -495,7 +539,6 @@ def run_store(
         _logger.warning(
             f"{n_components} components: {len(sign_vectors)} mixes to read, slow."
         )
-    mixed = cc.subset_mean_filters(normalised, sign_vectors)
     _logger.info(
         f"{variant.value}: {n_components} component(s), {len(sign_vectors)} mixes "
         f"read (--signs {args.signs})"
@@ -538,7 +581,6 @@ def run_store(
         participants = participants[: args.n_subjects]
     if len(participants) < 2:
         raise ValueError(f"need at least two paired participants; got {participants}.")
-    n_participants = len(participants)
 
     # ---- 3. selections and the grid's trial geometry ------------------------
     cache_freqs = _cache_frequency_grid(wavelet_sets, conditions)
@@ -601,6 +643,30 @@ def run_store(
         selections=selections,
         log_power=log_power,
     )
+    return ctx
+
+
+def run_store(
+    args: argparse.Namespace,
+    variant: IvaVariants,
+    store_condition: ConditionVariants,
+    *,
+    log_power: bool,
+) -> None:
+    """Enumerate, read, rank, test and draw the mixes of one stage-06b store."""
+    ctx = build_store_context(args, variant, store_condition, log_power=log_power)
+    if ctx is None:
+        return
+    experiment, music_type, conditions = ctx.experiment, ctx.music_type, ctx.conditions
+    participants, store_channels = ctx.participants, ctx.store_channels
+    n_participants = len(participants)
+    sign_vectors, normalised = ctx.sign_vectors, ctx.normalised
+    patterns, scales = ctx.patterns, ctx.scales
+    n_components = normalised.shape[0]
+    mixed = cc.subset_mean_filters(normalised, sign_vectors)
+    wavelet_sets, geometry, selections = ctx.wavelet_sets, ctx.geometry, ctx.selections
+    pre, post, windows = ctx.pre, ctx.post, ctx.windows
+    baseline_mask, baseline_token = ctx.baseline_mask, ctx.baseline_token
 
     # ---- 4. every mix's per-participant value -------------------------------
     values = {
@@ -632,8 +698,9 @@ def run_store(
         conditions,
         n_components,
     )
+    continuous = None if args.no_continuous else _run_continuous(args, ctx, values)
     if args.criterion == "tf_energy":
-        _run_tf_energy(args, ctx, values)
+        _run_tf_energy(args, ctx, values, continuous)
         return
 
     # ---- 5. rank, test, collect the mixes to draw ---------------------------
@@ -802,6 +869,7 @@ def run_store(
             table[table["lambda"] == args.lambdas[0]],
             {f"λ={lam:g}": mix for lam, mix in best_at.items()},
             title=f"Every mix — {tag}, {selection}, {window}",
+            points=_continuous_points(continuous, selection, window),
             save_path=plots_dir / selection / window / f"{prefix}mix_landscape.png",
         )
         plt.close("all")
@@ -844,7 +912,12 @@ def run_store(
         )
         for (selection, window, lam), keys in tops.items()
     ]
-    _draw_40hz_mixes(args, ctx, values, specs)
+    specs += _continuous_specs(
+        continuous, plots_dir, prefix, tag, args.contrast_alternative
+    )
+    _draw_40hz_mixes(
+        args, ctx, values, specs, None if continuous is None else continuous.expected
+    )
 
 
 @dataclass(frozen=True)
@@ -993,6 +1066,8 @@ class _DrawSpec:
     tag: str
     score_name: str
     alternative: str
+    #: Each mix's title, ``"<short name>: <members>"``; default ``"Mix r: ..."``.
+    names: list[str] | None = None
 
 
 def _draw_40hz_mixes(
@@ -1000,6 +1075,7 @@ def _draw_40hz_mixes(
     ctx: _StoreContext,
     values: dict[str, dict[tuple[str, str], np.ndarray]],
     specs: list[_DrawSpec],
+    expected: dict | None = None,
 ) -> None:
     """Read the drawn mixes again and draw them, one figure set per spec.
 
@@ -1010,11 +1086,12 @@ def _draw_40hz_mixes(
     conditions, participants = ctx.conditions, ctx.participants
     n_components = ctx.normalised.shape[0]
     comp_names = [f"{COMPONENT_PREFIX} {k + 1}" for k in range(n_components)]
-    drawn_index: dict[tuple[int, ...], int] = {}
+    drawn_index: dict[tuple[float, ...], int] = {}
     for spec in specs:
         for key in spec.keys:
             drawn_index.setdefault(key, len(drawn_index))
-    drawn_signs = np.asarray(list(drawn_index), dtype=np.int8).reshape(-1, n_components)
+    # Float: a continuous-weight key sits beside the sign vectors.
+    drawn_signs = np.asarray(list(drawn_index), dtype=float).reshape(-1, n_components)
     drawn_filters = cc.subset_mean_filters(ctx.normalised, drawn_signs)
     drawn_patterns = cc.mix_patterns(ctx.patterns, ctx.scales, drawn_signs)
 
@@ -1099,7 +1176,7 @@ def _draw_40hz_mixes(
         for window, mask in ctx.windows.items()
     }
     _log_drawn_consistency(
-        values, mix_values, ctx.sign_vectors, drawn_signs, conditions
+        values, mix_values, ctx.sign_vectors, drawn_signs, conditions, expected
     )
 
     # The onset-locked TF maps of every drawn mix, once: condition -> (P, n, F, W).
@@ -1124,13 +1201,13 @@ def _draw_40hz_mixes(
     for spec in specs:
         cell_dir, file_prefix, cell_tag = spec.out_dir, spec.prefix, spec.tag
         idx = [drawn_index[key] for key in spec.keys]
-        names = [
+        names = spec.names or [
             f"{MIX_PREFIX} {r + 1}: {cc.mix_label(key, COMPONENT_PREFIX)}"
             for r, key in enumerate(spec.keys)
         ]
         ccp.plot_mix_membership(
-            np.asarray(spec.keys),
-            [f"{MIX_PREFIX} {r + 1}" for r in range(len(spec.keys))],
+            np.asarray(spec.keys, dtype=float),
+            [name.split(":")[0] for name in names],
             comp_names,
             spec.scores,
             title=f"Top mixes ({spec.score_name}) — {cell_tag}",
@@ -1231,6 +1308,7 @@ def _run_tf_energy(
     args: argparse.Namespace,
     ctx: _StoreContext,
     values: dict[str, dict[tuple[str, str], np.ndarray]],
+    continuous: _Continuous | None = None,
 ) -> None:
     """``--criterion tf_energy``: rank the mixes on the whole TF map, then test the
     picks' 40 Hz values for Placebo > Psilocybin with the pick redone every time.
@@ -1591,6 +1669,7 @@ def _run_tf_energy(
             xlabel=f"mean Placebo {selection} value (pre-stimulus SD)",
             ylabel=f"mean Placebo − Psilocybin, {selection} (pre-stimulus SD)",
             title=f"Every mix on the 40 Hz axes — {cell_tag}",
+            points=_continuous_points(continuous, selection, draw["window"]),
             save_path=cell_dir / f"{prefix}mix_landscape_snr40.png",
         )
         ccp.plot_paired_values(
@@ -1629,7 +1708,263 @@ def _run_tf_energy(
             )
         plt.close("all")
     del maps
-    _draw_40hz_mixes(args, ctx, values, specs)
+    specs += _continuous_specs(continuous, plots_dir, prefix, tag, "greater")
+    _draw_40hz_mixes(
+        args, ctx, values, specs, None if continuous is None else continuous.expected
+    )
+
+
+@dataclass(frozen=True)
+class _ContinuousCell:
+    """One (selection, window, objective): the continuous optimum and the best
+    binary mix."""
+
+    fit: cc.ContinuousOptimum
+    binary_key: tuple[int, ...]
+    binary_score: float
+
+
+@dataclass(frozen=True)
+class _Continuous:
+    """:func:`_run_continuous`' result."""
+
+    cells: dict[tuple[str, str, str], _ContinuousCell]
+    #: Weights key → cell → condition → ``(P,)`` values, for the drawn-mix check.
+    expected: dict[tuple[float, ...], dict[tuple[str, str], dict[str, np.ndarray]]]
+
+
+def _weights_key(weights: np.ndarray) -> tuple[float, ...]:
+    return tuple(float(x) for x in weights)
+
+
+def _component_trial_statistics(
+    args: argparse.Namespace, ctx: _StoreContext, condition: str
+) -> dict[tuple[str, str], cc.TrialStatistics]:
+    """``(selection, window)`` → the K normalised filters' trial statistics.
+
+    One cache pass, read as ``replicate_snr_values`` reads it: the cache z-scored
+    (after ``log10`` for a log-power store), a selection's bins averaged, each filter
+    projected and its trials cut at the grid's onsets.
+    """
+    wavelet_set = ctx.wavelet_sets[condition]
+    channel_index = store_channel_index(wavelet_set, ctx.store_channels)
+    available = wavelet_set.open(ctx.participants[0]).shape[-1]
+    keep = available if args.n_times is None else min(args.n_times, available)
+    read = np.unique(
+        np.concatenate([np.asarray(b, dtype=int) for b in ctx.selections.values()])
+    )
+    positions = {
+        name: np.searchsorted(read, np.asarray(bins, dtype=int))
+        for name, bins in ctx.selections.items()
+    }
+    onsets = ctx.geometry[condition][0]
+    contrasts = {(s, w): [] for s in ctx.selections for w in ctx.windows}
+    covariances = {s: [] for s in ctx.selections}
+    _logger.info(f"[{condition}] continuous weights: reading the trial statistics")
+    subjects = iter_wavelet_subjects(
+        wavelet_set, ctx.participants, freq_indices=read, n_times=keep
+    )
+    for _name, wide in subjects:
+        if channel_index is not None:
+            wide = wide[channel_index]
+        fit = zscore_time(log10_power(wide)) if ctx.log_power else zscore_time(wide)
+        for selection, at_bins in positions.items():
+            trials, _ = at.cut_trials(
+                ctx.normalised @ fit[:, at_bins].mean(axis=1), onsets, ctx.pre, ctx.post
+            )
+            by_window, covariance = cc.trial_statistics(
+                trials, ctx.baseline_mask, ctx.windows
+            )
+            covariances[selection].append(covariance)
+            for window, contrast in by_window.items():
+                contrasts[(selection, window)].append(contrast)
+    return {
+        (s, w): cc.TrialStatistics(np.stack(c), np.stack(covariances[s]))
+        for (s, w), c in contrasts.items()
+    }
+
+
+def _run_continuous(
+    args: argparse.Namespace,
+    ctx: _StoreContext,
+    values: dict[str, dict[tuple[str, str], np.ndarray]],
+) -> _Continuous:
+    """The continuous-weight ceiling: per cell and ``--continuous_objectives`` entry,
+    the weights ``c ∈ [−1, 1]^K`` that maximise it, beside the best binary mix of it.
+
+    Chosen and scored on the same participants, so it is an in-sample ceiling; the
+    leave-one-out reads (not with ``--no_null``) show how much of it holds out of
+    sample, for the continuous weights and the binary pick alike.
+    """
+    conditions, participants = ctx.conditions, ctx.participants
+    stats = {c: _component_trial_statistics(args, ctx, c) for c in conditions}
+    # The single components come first, so the check always covers them.
+    checked = ctx.sign_vectors[:_CONTINUOUS_CHECK]
+    worst = max(
+        float(
+            np.nanmax(
+                np.abs(
+                    stats[c][cell].values(checked) - values[c][cell][:, : len(checked)]
+                )
+            )
+        )
+        for c in conditions
+        for cell in values[c]
+    )
+    _logger.info(
+        f"consistency: {len(checked)} mixes read from the trial statistics vs the "
+        f"cache pass, max |Δ| = {worst:.2e}"
+    )
+    starts = cc.with_negations(ctx.sign_vectors)[0]
+    comp_names = [f"{COMPONENT_PREFIX} {k + 1}" for k in range(starts.shape[1])]
+    rng = np.random.default_rng(args.seed)
+    rows, cells = [], {}
+    for selection, window in values[conditions[0]]:
+        placebo_stats, psilocybin_stats = (
+            stats[c][(selection, window)] for c in conditions
+        )
+        signs, pl, ps = (
+            ctx.sign_vectors,
+            values[conditions[0]][(selection, window)],
+            values[conditions[1]][(selection, window)],
+        )
+        if args.signs == "both":
+            signs, pl, ps = cc.with_negations(signs, pl, ps)
+        for objective in args.continuous_objectives:
+            # Pl − Ps is tested in the stage's direction; the Placebo response > 0.
+            alternative = (
+                args.contrast_alternative if objective == "separation" else "greater"
+            )
+            binary = cc.mix_scores(pl, ps, 0.0)
+            binary_score = cc.objective_values(pl, ps, objective).mean(axis=0)
+            b = int(np.argmax(binary_score))
+            fit = cc.optimise_weights(
+                placebo_stats, psilocybin_stats, objective, starts=starts, rng=rng
+            )
+            test = at.paired_test(
+                cc.objective_values(fit.placebo, fit.psilocybin, objective),
+                alternative,
+            )
+            direction = signs[b] / np.linalg.norm(signs[b])
+            row = {
+                "variant": ctx.variant.value,
+                "selection": selection,
+                "window": window,
+                "objective": objective,
+                "members": cc.mix_label(fit.weights, COMPONENT_PREFIX),
+                **{f"w_{n}": w for n, w in zip(comp_names, fit.weights)},
+                "score": fit.score,
+                "separation": fit.separation,
+                "snr_placebo": fit.snr_placebo,
+                "snr_psilocybin": fit.snr_psilocybin,
+                "wilcoxon_p_in_sample": test["p"],
+                "same_sign": test["same sign"],
+                "binary_members": cc.mix_label(signs[b], COMPONENT_PREFIX),
+                "binary_score": binary_score[b],
+                "binary_separation": binary.separation[b],
+                "binary_snr_placebo": binary.snr_placebo[b],
+                "gain": fit.score - binary_score[b],
+                "cosine_to_binary": float(
+                    fit.weights @ direction / np.linalg.norm(fit.weights)
+                ),
+                "n_participants": len(participants),
+            }
+            loo_text = ""
+            if not args.no_null:
+                _, held_out = cc.continuous_leave_one_out(
+                    placebo_stats, psilocybin_stats, objective, starts=starts, rng=rng
+                )
+                _, binary_held_out = cc.binary_leave_one_out(pl, ps, objective)
+                loo = at.paired_test(held_out, alternative)
+                binary_loo = at.paired_test(binary_held_out, alternative)
+                row |= {
+                    "loo_mean": held_out.mean(),
+                    "loo_wilcoxon_p": loo["p"],
+                    "binary_loo_mean": binary_held_out.mean(),
+                    "binary_loo_wilcoxon_p": binary_loo["p"],
+                }
+                loo_text = (
+                    f"; held out {held_out.mean():+.3f} (p {loo['p']:.4f}) vs binary "
+                    f"{binary_held_out.mean():+.3f} (p {binary_loo['p']:.4f})"
+                )
+            rows.append(row)
+            cells[(selection, window, objective)] = _ContinuousCell(
+                fit=fit,
+                binary_key=tuple(int(x) for x in signs[b]),
+                binary_score=float(binary_score[b]),
+            )
+            _logger.info(
+                f"[{selection}, {window}] {_OBJECTIVE_LABELS[objective]}: continuous "
+                f"{row['members']} {fit.score:+.3f} (Pl−Ps {fit.separation:+.3f}, "
+                f"Placebo {fit.snr_placebo:+.3f}) vs binary {row['binary_members']} "
+                f"{binary_score[b]:+.3f}, cosine {row['cosine_to_binary']:.2f}"
+                + loo_text
+            )
+
+    expected = {
+        _weights_key(cell.fit.weights): {
+            key: {c: stats[c][key].values(cell.fit.weights)[:, 0] for c in conditions}
+            for key in values[conditions[0]]
+        }
+        for cell in cells.values()
+    }
+    band_token = _spectrum(args) if args.band is None else args.band
+    stem = "component_combination_continuous" + (
+        f"_{ctx.baseline_token}" if ctx.baseline_token else ""
+    )
+    csv_path = (
+        _results_root(args, ctx.experiment)
+        / f"{stem}__{ctx.variant.value}__{band_token}__pca{args.n_pca}.csv"
+    )
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    _logger.info(f"saved {csv_path}")
+    return _Continuous(cells=cells, expected=expected)
+
+
+def _continuous_points(
+    continuous: _Continuous | None, selection: str, window: str
+) -> dict[str, tuple[float, float]]:
+    """The cell's continuous optima on the 40 Hz axes, ``(mean Placebo, Pl − Ps)``."""
+    if continuous is None:
+        return {}
+    return {
+        f"continuous, {_OBJECTIVE_LABELS[objective]}": (
+            cell.fit.snr_placebo,
+            cell.fit.separation,
+        )
+        for (s, w, objective), cell in continuous.cells.items()
+        if (s, w) == (selection, window)
+    }
+
+
+def _continuous_specs(
+    continuous: _Continuous | None,
+    plots_dir: Path,
+    prefix: str,
+    tag: str,
+    alternative: str,
+) -> list[_DrawSpec]:
+    """Per cell and objective, the continuous optimum beside the best binary mix."""
+    if continuous is None:
+        return []
+    return [
+        _DrawSpec(
+            selection=selection,
+            window=window,
+            keys=[_weights_key(cell.fit.weights), cell.binary_key],
+            scores=np.asarray([cell.fit.score, cell.binary_score]),
+            out_dir=plots_dir / selection / window,
+            prefix=f"{prefix}continuous__{objective}__",
+            tag=f"{tag}, {selection}, {window}, {_OBJECTIVE_LABELS[objective]}",
+            score_name=_OBJECTIVE_LABELS[objective],
+            alternative=alternative,
+            names=[
+                f"Continuous: {cc.mix_label(cell.fit.weights, COMPONENT_PREFIX)}",
+                f"Best binary: {cc.mix_label(cell.binary_key, COMPONENT_PREFIX)}",
+            ],
+        )
+        for (selection, window, objective), cell in continuous.cells.items()
+    ]
 
 
 def _log_drawn_consistency(
@@ -1638,21 +1973,38 @@ def _log_drawn_consistency(
     sign_vectors: np.ndarray,
     drawn_signs: np.ndarray,
     conditions: list[str],
+    expected: dict | None = None,
 ) -> None:
-    """The drawn mixes' values from the second pass against the first."""
-    index = {tuple(int(x) for x in s): i for i, s in enumerate(sign_vectors)}
-    worst = 0.0
+    """The drawn mixes' values from the second pass against the first.
+
+    A continuous-weight mix is compared with its value from the trial statistics,
+    *expected*: weights key → cell → condition → ``(P,)``.
+    """
+    index = {tuple(float(x) for x in s): i for i, s in enumerate(sign_vectors)}
+    worst = worst_continuous = 0.0
     for cell, by_condition in mix_values.items():
         for d, signs in enumerate(drawn_signs):
-            key = tuple(int(x) for x in signs)
-            sign = 1.0
-            if key not in index:
-                key, sign = tuple(-x for x in key), -1.0
+            key = tuple(float(x) for x in signs)
+            negated = tuple(-x for x in key)
             for c in conditions:
-                first = sign * values[c][cell][:, index[key]]
-                worst = max(worst, float(np.max(np.abs(first - by_condition[c][:, d]))))
+                if key in index or negated in index:
+                    sign = 1.0 if key in index else -1.0
+                    first = (
+                        sign * values[c][cell][:, index[key if sign > 0 else negated]]
+                    )
+                    gap = float(np.max(np.abs(first - by_condition[c][:, d])))
+                    worst = max(worst, gap)
+                elif expected is not None and key in expected:
+                    first = expected[key][cell][c]
+                    gap = float(np.max(np.abs(first - by_condition[c][:, d])))
+                    worst_continuous = max(worst_continuous, gap)
     _logger.info(
         f"consistency: drawn mixes, second read vs first, max |Δ| = {worst:.2e}"
+        + (
+            ""
+            if expected is None
+            else f"; continuous weights vs their trial statistics {worst_continuous:.2e}"
+        )
     )
 
 

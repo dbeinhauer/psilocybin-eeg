@@ -29,7 +29,14 @@ the Placebo response), with a selection-aware swap null and leave-one-out.
 Placebo − Psilocybin TF map (mean moderated t²) and tests its 40 Hz value one-sided,
 redoing the TF pick under every relabelling. `--selection_span whole`
 (`run_tf_energy_whole.pbs`) makes that pick once on the whole recording's binned map,
-with no onsets or baseline, for comparison.
+with no onsets or baseline, for comparison. Both criteria also search continuous
+weights `c ∈ [−1, 1]^K` for the largest 40 Hz Pl − Ps and, separately, the largest
+Placebo 40 Hz value (in-sample ceilings, read exactly from per-trial component
+statistics) and mark them beside the binary picks (`--no_continuous` skips them).
+`scripts/run_pick_comparison.py` (`run_pick_comparison.pbs`, `src/analysis/pick_comparison.py`)
+compares every pick on one footing: picked on the 40 Hz value, the trial-mean onset TF
+map or the whole-recording map, by Placebo SNR or Pl − Ps, binary or continuous, each
+tested at 40 Hz with the procedure redone under every relabelling (parallel workers).
 
 ## Environment
 
@@ -85,11 +92,12 @@ practice, by three CLI scripts too).
 - **`preprocessing/`** — `channel_prep` → `filtering` → `ica` → `time_alignment` for
   `psilo_music`; `stimulus_alignment` and `marker_shift` carry the ASSR path.
   `pipeline.py` orchestrates. Uses MNE `Raw`/`Epochs`.
-- **`analysis/`** — 13 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
+- **`analysis/`** — 15 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
   z-scoring + IVA polarity), `corrca.py` (Correlated Component Analysis, stage 06b),
   `wavelet_jica.py`, `iva_quality.py`,
   `iva_condition_comparison.py`, `condition_tracks.py`, `assr_trials.py`,
-  `assr_variants.py`, `pca_polarity.py`, `data_representations.py` (`AnalysisData`), `summary.py`
+  `assr_variants.py`, `component_combination.py` and `pick_comparison.py` (stage 09),
+  `pca_polarity.py`, `data_representations.py` (`AnalysisData`), `summary.py`
   (`EEGSummarizedAnalyzer`). Input shape convention:
   `(n_subjects, n_channels, n_timepoints)`; wavelet tensors are
   `(n_subjects, n_channels, n_freqs, n_times)`.
