@@ -16,12 +16,22 @@ job, and are kept because the questions recur.
 
 ## The preprocessing pipeline
 
+**Step 0 (`psilo_music` only): export the music labels.**
+`python scripts/run_music_labels_export.py` turns the labellers' spreadsheets in
+`data/events/psilo_music/original_music_annotation/` into
+`data/events/psilo_music/events_<MusicType>.csv`. The data cannot be reproduced without
+it: the coarse crop below and the time alignment both read these CSVs. Rerun it
+whenever a spreadsheet changes (see [`data/README.md`](../../../data/README.md)).
+
 `scripts/run_preprocessing.py`, in order:
 
 1. **Channel preparation** — rename raw EDF channels to montage names, set channel types
    (EEG, ECG, TAG/stim), apply the GSN-HydroCel montage, drop the boundary electrodes
    listed in `config/excluded_electrodes/`.
-2. **Filtering** — crop the first and last 10 s, 50 Hz notch, FIR bandpass 1-100 Hz,
+2. **Filtering** — crop up to 10 s (`--edge_trim_sec`) off each end, shortened so at
+   least `--music_margin_sec` (1 s) of silence stays before and after the music (the
+   music is located on the TAG channel from the labels; ASSR crops around its trials
+   the same way), 50 Hz notch, FIR bandpass 1-100 Hz,
    RANSAC bad-channel detection and interpolation, average reference, AutoReject epoch
    annotation.
 3. **ICA** — extended-Infomax, ICLabel classification, threshold-based component
@@ -35,7 +45,11 @@ The experiments recover stimulus timing differently, and this is the single most
 consequential difference between them.
 
 - **`psilo_music`** carries a **TAG channel** with the music signal. Recordings are
-  aligned by cross-correlating it: `scripts/run_time_alignment.py`.
+  aligned by cross-correlating it: `scripts/run_time_alignment.py`, over both
+  conditions at once, so each music type has one time base. The same run places the
+  hand-labelled music events (beats, kicks, sections, `data/events/psilo_music/events_<MusicType>.csv`) on
+  that clock and writes `<Condition>_<MusicType>.music_events.csv` next to the
+  concatenated arrays (`music_label_alignment.ipynb` shows how the offset is found).
 - **`assr`** has no TAG channel. Timing comes from `fam+` **annotations**, and those are
   systematically late: `scripts/run_stimulus_alignment.py`.
 

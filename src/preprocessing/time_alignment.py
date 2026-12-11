@@ -127,10 +127,13 @@ class TimeAligner(LoggerMixin):
             self.shifts
         )  # latest start across all signals (just the highest shift).
 
-        # Earliest end across signals is determined by the lowest index of the ends after shifts are applied.
+        # Signal i's sample k sits at reference index k + shift_i (see
+        # get_crop_indices_for_signal), so it ends at shift_i + len_i. The -1 keeps
+        # crop_all_raw_to_alignment's inclusive MNE crop (end - start + 1 samples)
+        # inside the shortest-ending signal.
         signals = [tag.tag_signal for tag in self.all_tags]
-        ends = [start + len(sig) - shift for sig, shift in zip(signals, self.shifts)]
-        end = min(ends)
+        ends = [shift + len(sig) for sig, shift in zip(signals, self.shifts)]
+        end = min(ends) - 1
 
         return start, end
 

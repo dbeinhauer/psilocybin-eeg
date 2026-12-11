@@ -6,6 +6,7 @@ from src.definitions.fields import (
     ConditionVariants,
     CoordinateSystems,
     ExperimentNames,
+    MusicTypeVariants,
 )
 
 
@@ -148,7 +149,13 @@ class ProjectPaths:
     RAW_DATA_DIR = DATA_DIR / "raw"  # Directory for all raw data files.
     EVENTS_DIR = (
         DATA_DIR / "events"
-    )  # Directory with the recording-native `.evt` event exports (microsecond event times in the acquisition software's own time base; one file per recording, same stem as the raw file).
+    )  # Root of the stimulus event files, one subdirectory per experiment (`get_events_dir`): `assr/` holds the recording-native `.evt` exports (microsecond event times in the acquisition software's own time base; one file per recording, same stem as the raw file), `psilo_music/` the hand-labelled music events (`get_music_labels_path`).
+    MUSIC_ANNOTATION_SOURCE_DIR_NAME = "original_music_annotation"  # Subdirectory of the psilo_music events directory holding the labellers' original spreadsheets, which `scripts/run_music_labels_export.py` turns into the label CSVs.
+    MUSIC_ANNOTATION_SOURCE_FILENAMES = {
+        MusicTypeVariants.CLASSICAL: "Timing Boyce with baseline.xlsx",
+        MusicTypeVariants.PSYTRANCE: "Timing Prasense with baseline.xlsx",
+    }  # Music type -> its original spreadsheet (column A: time in ms, column B: label).
+    MUSIC_EVENTS_SUFFIX = ".music_events.csv"  # Filename suffix for the music events placed on a label's time base, saved next to its concatenated array (same prefix as the array).
     INTERIM_DATA_DIR = (
         DATA_DIR / "interim"
     )  # Directory for intermediate products (before ICA, etc.).
@@ -174,6 +181,36 @@ class ProjectPaths:
     EXCLUDED_PARTICIPANTS_DIR = (
         DATA_DIR / "excluded_participants"
     )  # Directory where excluded participants from processing are stored (typically due to bad data quality).
+
+    @staticmethod
+    def get_events_dir(experiment_name: ExperimentNames) -> Path:
+        """The experiment's stimulus event files, ``data/events/<experiment>/``."""
+        return ProjectPaths.EVENTS_DIR / experiment_name.value
+
+    @staticmethod
+    def get_music_labels_path(music_type: MusicTypeVariants) -> Path:
+        """
+        The hand-labelled events of one piece, ``events_<MusicType>.csv``.
+
+        Two columns, as extracted from the labellers' spreadsheets
+        (:meth:`get_music_annotation_source_path`) by
+        ``scripts/run_music_labels_export.py``: ``time_ms`` (the event time in ms on
+        the audio file's own clock) and ``label`` (the label text). Read by
+        :func:`src.preprocessing.music_labels.load_music_labels`.
+        """
+        return (
+            ProjectPaths.get_events_dir(ExperimentNames.PSILO_MUSIC)
+            / f"events_{music_type.value}.csv"
+        )
+
+    @staticmethod
+    def get_music_annotation_source_path(music_type: MusicTypeVariants) -> Path:
+        """The labellers' original spreadsheet of one piece."""
+        return (
+            ProjectPaths.get_events_dir(ExperimentNames.PSILO_MUSIC)
+            / ProjectPaths.MUSIC_ANNOTATION_SOURCE_DIR_NAME
+            / ProjectPaths.MUSIC_ANNOTATION_SOURCE_FILENAMES[music_type]
+        )
 
     @staticmethod
     def get_experiment_data_dir(

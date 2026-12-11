@@ -19,6 +19,7 @@ EGI, Placebo/Psilocybin × CLASSIC/PSYTRANCE) and the **ASSR** dataset (annotate
 | `raw_dataset_inspection.ipynb` | Metadata-level integrity check of a raw dataset *before* preprocessing |
 | `eeg_data_inspection.ipynb` | Interactive inspection of a single recording across preprocessing stages |
 | `time_alignment.ipynb` | Run and verify cross-correlation time alignment (music dataset, TAG channel) |
+| `music_label_alignment.ipynb` | Place the hand-labelled music events (beats, kicks, sections; `data/events/psilo_music/events_<MusicType>.csv`) on each label's time base via the TAG channel, and inspect the fit (`src/preprocessing/music_labels.py`) |
 | `stimulus_alignment.ipynb` | Run and verify two-stage stimulus alignment (ASSR dataset, `fam+` markers) |
 | `assr_data_inspection.ipynb` | Inspect ASSR annotation labels, counts, and stimulus-onset timing |
 | `assr_annotation_discrepancy.ipynb` | Diagnose why the MNE-read `fam+` markers disagree with the `.evt` event exports |
@@ -85,7 +86,7 @@ orphan `bgin` markers not followed by a `fam+`.
 ### `assr_annotation_discrepancy.ipynb` — Why the markers are late
 
 Checks the `fam+` annotations MNE reads from the raw EDF against the
-recording-native `.evt` exports in `data/events/` (microsecond event times, one
+recording-native `.evt` exports in `data/events/assr/` (microsecond event times, one
 file per recording), and asks whether the known marker error is *systematic* or
 *random*. Walks one recording event by event, then scans all 38: per-recording
 shift, within-recording residual, `bgin` as a cross-check, the mechanism, and
@@ -100,7 +101,7 @@ is the exact source of the ≈ −0.4 s lag that `assr_stimulus_onset_offset.ipy
 measured by ITC and froze into `AssrEpoch.MARKER_ONSET_OFFSET_S`; the global
 constant leaves a per-subject residual spanning 83 ms (> 3 cycles at 40 Hz).
 
-> Needs `data/events/*.evt`. Diagnostic only — changes nothing on disk.
+> Needs `data/events/assr/*.evt`. Diagnostic only — changes nothing on disk.
 
 ### `assr_stimulus_timing_verification.ipynb` — Are the stored onsets right?
 

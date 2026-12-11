@@ -62,6 +62,11 @@ source /opt/myproject/.venv/bin/activate
 
 WAVELET_DIR="/mnt/data/processed"
 
+# --process_and_save rebuilds each label's concatenated array from RAW_CROPPED before
+# the wavelets are computed. Without it a saved array is reused, which after a new time
+# alignment (run_time_alignment.pbs) is the OLD crop: the store would silently stay on
+# the old time base.
+
 # ===== WAVELET POWER =====
 
 # ----- Placebo -----
@@ -71,6 +76,7 @@ python /mnt/scripts/run_analysis.py \
     --analysis wavelet_power \
     --experiment psilo_music \
     --condition Placebo \
+    --process_and_save \
     --wavelet_data_dir "$WAVELET_DIR" \
     --n_jobs -1
 
@@ -80,6 +86,7 @@ python /mnt/scripts/run_analysis.py \
     --analysis wavelet_power \
     --experiment psilo_music \
     --condition Psilocybin \
+    --process_and_save \
     --wavelet_data_dir "$WAVELET_DIR" \
     --n_jobs -1
 

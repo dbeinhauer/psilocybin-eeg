@@ -14,6 +14,7 @@ from src.preprocessing.stimulus_alignment import (
     StimulusMarker,
     get_stimulus_onset_samples,
     coarse_crop_to_stimulus_span,
+    crop_around_span,
     align_raws,
     apply_keep_segments_to_array,
     rescale_onsets,
@@ -441,6 +442,15 @@ class TestCoarseCrop:
         # removed_end = min(10000, max(0,299-500)) = 0; end = 1499. kept all 1500.
         assert cropped.n_times == 1500
         assert get_stimulus_onset_samples(cropped, "fam+").tolist() == [200, 1200]
+
+    def test_span_beyond_the_recording_keeps_that_end(self):
+        # A music recording that started 300 ms into the music (first < 0) keeps its
+        # whole start; the end is trimmed as usual. Ramp data: content = sample index.
+        raw = _make_raw_with_onsets([], 20000)
+        cropped = crop_around_span(raw, -300, 5000, trim_sec=10.0, min_keep_sec=1.0)
+        # start 0; post lead 19999-5000 = 14999 -> removed_end = min(10000, 13999).
+        assert cropped.n_times == 10000
+        assert cropped.get_data()[0, 0] == 0.0
 
     def test_no_annotations_returns_copy(self):
         raw = _make_raw_with_onsets([], 1000)

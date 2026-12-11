@@ -66,8 +66,9 @@ ruff format .                         # format
 Pipeline stages:
 
 ```bash
+python scripts/run_music_labels_export.py   # step 0: label xlsx -> data/events/psilo_music/*.csv
 python scripts/run_preprocessing.py --raw_processing --plot_results
-python scripts/run_time_alignment.py --condition Placebo --music_type CLASSIC
+python scripts/run_time_alignment.py --music_type CLASSIC   # both conditions at once
 python scripts/run_isc.py --music_type CLASSIC PSYTRANCE
 python scripts/run_mean_variance.py --music_type CLASSIC PSYTRANCE
 python scripts/run_analysis.py --analysis wavelet_power   # --analysis is required

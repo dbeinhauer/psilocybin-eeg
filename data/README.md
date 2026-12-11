@@ -25,9 +25,32 @@ data/
 │       ├── after_ica/       # Main preprocessed output (.fif)
 │       ├── cropped/         # Time-aligned, cropped data (.fif)
 │       └── raw_excluded_ic/ # Metadata CSV of excluded ICs
+├── events/                  # Stimulus event files, one subdirectory per experiment
+│   ├── assr/                # Recording-native .evt exports (one per recording)
+│   └── psilo_music/
+│       ├── original_music_annotation/  # Labellers' spreadsheets (.xlsx), the source
+│       ├── events_CLASSIC.csv          # Generated: scripts/run_music_labels_export.py
+│       └── events_PSYTRANCE.csv        # Generated: scripts/run_music_labels_export.py
 └── excluded_participants/   # Exclusion CSVs with explanations
     └── psilo_music.csv
 ```
+
+## Music labels (generated, needed to reproduce psilo_music)
+
+The hand-labelled music events (beats, kicks, bass, sections) come as one spreadsheet
+per piece in `events/psilo_music/original_music_annotation/` (column A: time in ms on
+the audio file's clock, column B: label). The pipeline reads CSV exports of them, which
+must be generated **before preprocessing**:
+
+```bash
+python scripts/run_music_labels_export.py            # both pieces
+python scripts/run_music_labels_export.py --dry_run  # check only, write nothing
+```
+
+They are read by the preprocessing crop (to keep the music's pre/post margins) and by
+the time alignment (which writes `<Condition>_<MusicType>.music_events.csv` next to the
+concatenated arrays). After editing a spreadsheet, rerun the export and the time
+alignment; if the first or last beat moved, rerun preprocessing as well.
 
 ## File Naming Convention
 
@@ -57,3 +80,4 @@ categories are defined in `src.definitions.fields.ExclusionCategories`:
 | `bad_music` | Wrong TAG channel signal |
 | `bad_power_spectrum` | Abnormal power spectrum (bad data quality) |
 | `missing_trials` | Some of the trials are missing for the participant |
+| `incomplete_music` | Recording starts after the music starts or ends before it ends, so no pre-/post-music margin |

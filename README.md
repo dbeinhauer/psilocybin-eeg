@@ -138,9 +138,16 @@ See [`data/README.md`](data/README.md) for naming conventions.
 
 ### 1. Preprocessing (`scripts/run_preprocessing.py`)
 
+**Step 0 (`psilo_music`), required to reproduce the data:**
+`scripts/run_music_labels_export.py` exports the music label spreadsheets
+(`data/events/psilo_music/original_music_annotation/`) to
+`data/events/psilo_music/events_<MusicType>.csv`. The crop below and the time
+alignment read them, so it runs first. See [`data/README.md`](data/README.md).
+
 1. **Channel preparation** — rename raw EDF channels to montage names, set channel types
    (EEG, ECG, TAG/stim), apply the GSN-HydroCel montage, exclude boundary electrodes
-2. **Signal filtering** — crop first/last 10 s, 50 Hz notch, FIR bandpass 1–100 Hz,
+2. **Signal filtering** — crop up to 10 s off each end, keeping at least 1 s before and
+   after the music, 50 Hz notch, FIR bandpass 1–100 Hz,
    RANSAC bad-channel detection and interpolation, average reference, AutoReject epoch
    annotation
 3. **ICA artifact removal** — extended-Infomax ICA, ICLabel classification, threshold-based
@@ -157,8 +164,9 @@ See [`data/README.md`](data/README.md) for naming conventions.
 ### 3. Analysis
 
 ```bash
+python scripts/run_music_labels_export.py
 python scripts/run_preprocessing.py --raw_processing --plot_results
-python scripts/run_time_alignment.py --condition Placebo --music_type CLASSIC
+python scripts/run_time_alignment.py --music_type CLASSIC
 
 python scripts/run_isc.py --music_type CLASSIC PSYTRANCE
 python scripts/run_mean_variance.py --music_type CLASSIC PSYTRANCE

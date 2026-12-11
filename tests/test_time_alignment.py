@@ -85,6 +85,18 @@ class TestTimeAligner:
         assert aligner.reference_idx == 1
         np.testing.assert_array_equal(aligner.shifts, [-10, 0, 10])
 
+    def test_crop_covers_whole_overlap(self, shifted_tags):
+        """Shifted signals crop to their full common span, base[120:1100]."""
+        aligner = TimeAligner(shifted_tags, sfreq=250.0)
+        cropped = aligner.crop_to_overlap()
+        # The last overlapping sample is held back for the inclusive MNE crop.
+        assert all(len(s) == 979 for s in cropped)
+        for sig in cropped[1:]:
+            np.testing.assert_array_equal(sig, cropped[0])
+        # The earliest-ending signal (file0) is used up to its last kept sample.
+        _, crop_end = aligner.get_crop_indices_for_signal(aligner.shifts[0])
+        assert crop_end == len(shifted_tags[0].tag_signal) - 1
+
     def test_get_crop_indices_for_signal(self, aligned_tags):
         aligner = TimeAligner(aligned_tags, sfreq=250.0)
         crop_start, crop_end = aligner.get_crop_indices_for_signal(shift=0)

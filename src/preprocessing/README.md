@@ -24,7 +24,7 @@ annotation. The diagnosis is in
 [`notebooks/00-preprocessing/assr_annotation_discrepancy.ipynb`](../../notebooks/00-preprocessing/assr_annotation_discrepancy.ipynb).
 
 The remainder is recoverable from the recording-native `.evt` exports in
-`data/events/`, so it is calibrated once and reused:
+`data/events/assr/`, so it is calibrated once and reused:
 
 ```bash
 # Measure every recording -> config/participant_mappings/assr_time_shift.csv

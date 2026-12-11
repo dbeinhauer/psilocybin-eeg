@@ -124,6 +124,20 @@ class MusicTypeVariants(Enum):
     ASSR = "ASSR"
 
 
+class MusicEventKinds(Enum):
+    """
+    Kinds of the hand-labelled music events in
+    ``data/events/psilo_music/events_<MusicType>.csv``
+    (see :mod:`src.preprocessing.music_labels`).
+    """
+
+    START = "start"  # The labelling's own start marker, not a musical event.
+    BEAT = "beat"  # A beat of the classical piece (the "Location N" markers).
+    KICK = "kick"  # A kick drum of the psytrance track.
+    BASS = "bass"  # An off-beat bass note of the psytrance track ("Basa").
+    SECTION = "section"  # A section boundary of the psytrance track ("E01 - ...").
+
+
 # All data types of the SingleDataMetadata values.
 SingleDataMetadataTypes = ConditionVariants | MusicTypeVariants | str
 
@@ -170,6 +184,7 @@ class ExclusionCategories(Enum):
         "wrong_condition"  # Recorded under the wrong measurement condition.
     )
     ORPHAN_BGIN = "orphan_bgin"  # `bgin` annotation label without corresponding stimulus label (fam+ in ASSR).
+    INCOMPLETE_MUSIC = "incomplete_music"  # The recording does not hold the music track plus its margin (src.preprocessing.music_labels.MUSIC_MARGIN_S) on both sides, e.g. it started after the music did.
 
 
 # Exclusion categories applied when *fitting* an alignment, per experiment.
@@ -178,14 +193,20 @@ class ExclusionCategories(Enum):
 # A recording dropped here can never be selected later, because it will not have been
 # aligned; and because the alignment trims to group minima, one bad recording degrades
 # the result for everyone. Only categories that would corrupt the fit belong here:
-# BAD_MUSIC (a wrong TAG channel wrecks the cross-correlation) and WRONG_CONDITION
-# (the recording is not what its metadata claims).
+# BAD_MUSIC (a wrong TAG channel wrecks the cross-correlation), INCOMPLETE_MUSIC (one
+# recording without the pre-/post-music margin removes it from every recording) and
+# WRONG_CONDITION (the recording is not what its metadata claims).
 #
-# Both the alignment scripts and
-# :meth:`~src.analysis.summary.EEGSummarizedAnalyzer.load_pre_alignment_data` read this,
-# so the stored crops and the wavelet cache are guaranteed to describe the same splice.
+# The alignment scripts, :class:`~src.analysis.summary.EEGSummarizedAnalyzer` (which
+# always excludes these, whatever an analysis asks for: an unaligned recording has no
+# crop to load) and :meth:`~src.analysis.summary.EEGSummarizedAnalyzer
+# .load_pre_alignment_data` read this, so the stored crops and the wavelet cache are
+# guaranteed to describe the same splice.
 ALIGNMENT_EXCLUSIONS: dict[ExperimentNames, tuple[ExclusionCategories, ...]] = {
-    ExperimentNames.PSILO_MUSIC: (ExclusionCategories.BAD_MUSIC,),
+    ExperimentNames.PSILO_MUSIC: (
+        ExclusionCategories.BAD_MUSIC,
+        ExclusionCategories.INCOMPLETE_MUSIC,
+    ),
     ExperimentNames.ASSR: (ExclusionCategories.WRONG_CONDITION,),
 }
 

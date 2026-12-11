@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.preprocessing.pipeline import DatasetHandler
+from src.preprocessing.music_labels import MUSIC_MARGIN_S
 from src.definitions.fields import ExperimentNames, CoordinateSystems
 
 if __name__ == "__main__":
@@ -21,6 +22,22 @@ if __name__ == "__main__":
         default=ExperimentNames.PSILO_MUSIC.value,
         choices=[experiment.value for experiment in ExperimentNames],
         help="Which experiment dataset to preprocess.",
+    )
+    parser.add_argument(
+        "--edge_trim_sec",
+        type=float,
+        default=10.0,
+        help=(
+            "Maximum time trimmed from each end of a recording before filtering "
+            "(its edges are noisy). Shortened where it would reach into the stimulus: "
+            "the ASSR onsets, or the music plus --music_margin_sec."
+        ),
+    )
+    parser.add_argument(
+        "--music_margin_sec",
+        type=float,
+        default=MUSIC_MARGIN_S,
+        help="Minimum non-music time a music recording keeps before and after its music.",
     )
     parser.set_defaults(raw_processing=False)
     parser.add_argument(
@@ -46,6 +63,8 @@ if __name__ == "__main__":
     data_handler = DatasetHandler(
         ExperimentNames(args.experiment),
         CoordinateSystems.HYDROGEL_257_NO_FIDUCIALS,
+        edge_trim_sec=args.edge_trim_sec,
+        music_margin_sec=args.music_margin_sec,
     )
 
     if args.raw_processing:
