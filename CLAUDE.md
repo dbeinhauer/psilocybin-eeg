@@ -25,6 +25,11 @@ held-out validation set and is never trained on. Stage 09
 decomposition: it averages every signed subset of the max-abs-normalised CorrCA filters
 and keeps the mix that best separates Placebo from Psilocybin at 40 Hz (optionally plus
 the Placebo response), with a selection-aware swap null and leave-one-out.
+`--criterion tf_energy` (`run_tf_energy.pbs`) instead picks the mix on the whole
+Placebo − Psilocybin TF map (mean moderated t²) and tests its 40 Hz value one-sided,
+redoing the TF pick under every relabelling. `--selection_span whole`
+(`run_tf_energy_whole.pbs`) makes that pick once on the whole recording's binned map,
+with no onsets or baseline, for comparison.
 
 ## Environment
 

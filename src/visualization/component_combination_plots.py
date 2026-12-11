@@ -16,7 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from src.visualization.iva_quality_plots import save_fig
+from src.visualization.iva_quality_plots import safe_vlim, save_fig
 
 _PLUS_COLOR = "#0072B2"
 _MINUS_COLOR = "#D55E00"
@@ -25,27 +25,33 @@ _BEST_COLOR = "#B8860B"
 
 def plot_mix_landscape(
     table: pd.DataFrame,
-    best: Mapping[float, int],
+    best: Mapping[str, int],
     *,
+    x: str = "snr_placebo",
+    y: str = "separation",
+    xlabel: str = "mean Placebo 40 Hz value (pre-stimulus SD)",
+    ylabel: str = "mean Placebo − Psilocybin (pre-stimulus SD)",
     title: str,
     save_path: Optional[Path] = None,
 ):
-    """Every mix as a point: Placebo response (x) against the condition separation (y).
+    """Every mix as a point, *x* against *y*; the single components ringed and named.
 
-    The single components are ringed and named; the best mix at each ``λ`` is a star.
-    A score ``separation + λ · SNR_Placebo`` is constant along a line of slope ``−λ``,
-    so the best mix at ``λ`` is where such a line last touches the cloud.
+    With the defaults (``snr40``), a score ``separation + λ · SNR_Placebo`` is constant
+    along a line of slope ``−λ``, so the best mix at ``λ`` is where such a line last
+    touches the cloud. With ``tf_energy``, x is the TF energy score and y the 40 Hz t,
+    which shows whether the mixes that separate the whole map also separate 40 Hz.
 
-    :param table: One ``λ``'s rows of :func:`~src.analysis.component_combination.mix_table`
-        (the coordinates do not depend on ``λ``).
-    :param best: ``λ`` → the ``mix`` index chosen at it.
+    :param table: One row per mix with ``mix``, ``members``, ``n_members``, *x* and
+        *y* (e.g. one ``λ``'s rows of
+        :func:`~src.analysis.component_combination.mix_table`).
+    :param best: A label (e.g. ``"λ=0"``) → the ``mix`` it picked, drawn as a star.
     """
     by_mix = table.drop_duplicates("mix").set_index("mix")
     fig, ax = plt.subplots(figsize=(7.2, 5.6), layout="constrained")
     sizes = by_mix["n_members"].to_numpy()
     points = ax.scatter(
-        by_mix["snr_placebo"],
-        by_mix["separation"],
+        by_mix[x],
+        by_mix[y],
         c=sizes,
         cmap="viridis",
         s=14,
@@ -55,8 +61,8 @@ def plot_mix_landscape(
     fig.colorbar(points, ax=ax, label="components in the mix")
     singles = by_mix[by_mix["n_members"] == 1]
     ax.scatter(
-        singles["snr_placebo"],
-        singles["separation"],
+        singles[x],
+        singles[y],
         facecolor="none",
         edgecolor="black",
         s=70,
@@ -65,20 +71,20 @@ def plot_mix_landscape(
     for _, row in singles.iterrows():
         ax.annotate(
             row["members"],
-            (row["snr_placebo"], row["separation"]),
+            (row[x], row[y]),
             xytext=(5, -9),
             textcoords="offset points",
             fontsize=8,
         )
-    # One star and one label per chosen mix, naming every λ that picked it.
-    lambdas_of: dict[int, list[float]] = {}
-    for lam, mix in best.items():
-        lambdas_of.setdefault(mix, []).append(lam)
-    for mix, lams in lambdas_of.items():
+    # One star and one label per chosen mix, naming every label that picked it.
+    labels_of: dict[int, list[str]] = {}
+    for label, mix in best.items():
+        labels_of.setdefault(mix, []).append(label)
+    for mix, labels in labels_of.items():
         row = by_mix.loc[mix]
         ax.scatter(
-            row["snr_placebo"],
-            row["separation"],
+            row[x],
+            row[y],
             marker="*",
             s=220,
             color=_BEST_COLOR,
@@ -87,8 +93,8 @@ def plot_mix_landscape(
             zorder=5,
         )
         ax.annotate(
-            f"λ={', '.join(f'{lam:g}' for lam in lams)}: {row['members']}",
-            (row["snr_placebo"], row["separation"]),
+            f"{', '.join(labels)}: {row['members']}",
+            (row[x], row[y]),
             xytext=(8, 6),
             textcoords="offset points",
             fontsize=8.5,
@@ -96,8 +102,8 @@ def plot_mix_landscape(
         )
     ax.axhline(0.0, color="0.5", lw=0.8)
     ax.axvline(0.0, color="0.5", lw=0.8)
-    ax.set_xlabel("mean Placebo 40 Hz value (pre-stimulus SD)")
-    ax.set_ylabel("mean Placebo − Psilocybin (pre-stimulus SD)")
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
     ax.set_title(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig
@@ -146,22 +152,41 @@ def plot_mix_membership(
 
 def plot_selection_null(
     null: np.ndarray,
-    p_value: float,
+    scores: Sequence[float],
+    names: Sequence[str],
+    p_values: Sequence[float],
     *,
+    xlabel: str = "score; histogram: best score over all mixes per relabelling",
     title: str,
     save_path: Optional[Path] = None,
 ):
-    """The best score under every condition relabelling, the observed one marked.
+    """A selection-aware null, the observed top mixes marked.
 
-    :param null: ``(N,)`` max score per relabelling, row 0 the observed labelling.
+    Each line is one of the observed top mixes. With ``snr40`` its p is the share of
+    relabellings whose *best* mix scored at least as high; with ``tf_energy`` the
+    histogram is the 40 Hz t of each relabelling's own pick. Either way the p accounts
+    for the whole search.
+
+    :param null: ``(N,)`` one value per relabelling, row 0 the observed labelling.
+    :param scores: Observed score of each marked mix, best first.
+    :param names: Each mix's legend name, e.g. ``"Mix 1: +CC 3 −CC 4"``.
+    :param p_values: Each mix's p against *null*.
     """
     null = np.asarray(null, dtype=float)
-    fig, ax = plt.subplots(figsize=(6.4, 3.8), layout="constrained")
-    ax.hist(null, bins=min(60, max(10, null.size // 40)), color="0.65", lw=0)
-    ax.axvline(null[0], color=_BEST_COLOR, lw=2.2, label="observed")
-    ax.set_xlabel("best score over all mixes")
+    fig, ax = plt.subplots(figsize=(7.6, 4.0), layout="constrained")
+    ax.hist(null, bins=min(60, max(10, null.size // 40)), color="0.75", lw=0)
+    colors = plt.get_cmap("tab10").colors
+    for r, (score, name, p) in enumerate(zip(scores, names, p_values)):
+        ax.axvline(
+            score,
+            color=_BEST_COLOR if r == 0 else colors[(r + 1) % len(colors)],
+            lw=2.4 if r == 0 else 1.6,
+            ls="-" if r == 0 else (0, (4, 2)),
+            label=f"{name}   p = {p:.4f}",
+        )
+    ax.set_xlabel(xlabel)
     ax.set_ylabel("relabellings")
-    ax.legend(loc="upper right", fontsize=9, title=f"p = {p_value:.4f}")
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8.5, frameon=False)
     ax.set_title(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig
@@ -175,6 +200,7 @@ def plot_leave_one_out(
     p_value: float,
     *,
     component_prefix: str = "CC",
+    value_label: str = "Placebo − Psilocybin",
     title: str,
     save_path: Optional[Path] = None,
 ):
@@ -188,6 +214,7 @@ def plot_leave_one_out(
     :param held_out: ``(P,)`` held-out differences.
     :param in_sample: ``(P,)`` differences through the all-participant pick.
     :param p_value: Wilcoxon on *held_out*.
+    :param value_label: The right panel's y label.
     """
     fig, (left, right) = plt.subplots(
         1,
@@ -211,8 +238,147 @@ def plot_leave_one_out(
     )
     right.scatter(x, held_out, color=_BEST_COLOR, s=34, label="held out", zorder=3)
     right.set_xticks(x, participants, rotation=45, ha="right")
-    right.set_ylabel("Placebo − Psilocybin")
+    right.set_ylabel(value_label)
     right.legend(fontsize=9, title=f"held-out Wilcoxon p = {p_value:.4f}")
+    fig.suptitle(title, fontsize=10.5)
+    save_fig(fig, save_path)
+    return fig
+
+
+def plot_t_maps(
+    t_maps: np.ndarray,
+    freqs: np.ndarray,
+    times: np.ndarray,
+    names: Sequence[str],
+    scores: Sequence[float],
+    *,
+    score_label: str = "S",
+    xlabel: str = "time from onset (s)",
+    title: str,
+    save_path: Optional[Path] = None,
+):
+    """The t map of each drawn mix, Placebo − Psilocybin, one shared colour scale.
+
+    :param t_maps: ``(n, F, W)`` t, signed for each (oriented) mix.
+    :param scores: Each mix's score, shown in its title as ``<score_label> = ...``.
+    """
+    t_maps = np.asarray(t_maps, dtype=float)
+    n = t_maps.shape[0]
+    vlim = safe_vlim(t_maps)
+    fig, axes = plt.subplots(
+        1, n, figsize=(0.4 + 3.6 * n, 3.6), layout="constrained", squeeze=False
+    )
+    freqs = np.asarray(freqs, dtype=float)
+    times = np.asarray(times, dtype=float)
+    # Pixel centres on the samples.
+    dt = (times[-1] - times[0]) / max(times.size - 1, 1) / 2
+    df = (freqs[-1] - freqs[0]) / max(freqs.size - 1, 1) / 2
+    extent = [times[0] - dt, times[-1] + dt, freqs[0] - df, freqs[-1] + df]
+    image = None
+    for ax, t, name, score in zip(axes[0], t_maps, names, scores):
+        image = ax.imshow(
+            t,
+            origin="lower",
+            aspect="auto",
+            extent=extent,
+            cmap="RdBu_r",
+            vmin=-vlim,
+            vmax=vlim,
+            interpolation="nearest",
+        )
+        ax.set_title(f"{name}\n{score_label} = {score:.3f}", fontsize=9)
+        ax.set_xlabel(xlabel)
+    axes[0, 0].set_ylabel("frequency (Hz)")
+    bar = fig.colorbar(image, ax=axes[0].tolist(), shrink=0.9)
+    bar.set_label("moderated paired t (Pl − Ps)")
+    fig.suptitle(title, fontsize=10.5)
+    save_fig(fig, save_path)
+    return fig
+
+
+def plot_frequency_profiles(
+    profiles: np.ndarray,
+    freqs: np.ndarray,
+    names: Sequence[str],
+    *,
+    marks: Sequence[float] = (),
+    ylabel: str = "mean moderated t² over the window",
+    title: str,
+    save_path: Optional[Path] = None,
+):
+    """Where on the frequency axis each drawn mix's TF energy sits.
+
+    :param profiles: ``(n, F)`` mean ``t̃²`` over the window's time, per frequency row;
+        its mean over frequency is the mix's score.
+    :param marks: Frequencies to mark, e.g. the 40 Hz stimulation rate.
+    """
+    profiles = np.asarray(profiles, dtype=float)
+    fig, ax = plt.subplots(figsize=(8.6, 4.0), layout="constrained")
+    colors = plt.get_cmap("tab10").colors
+    for r, (profile, name) in enumerate(zip(profiles, names)):
+        ax.plot(
+            freqs,
+            profile,
+            color=_BEST_COLOR if r == 0 else colors[(r + 1) % len(colors)],
+            lw=2.2 if r == 0 else 1.3,
+            label=f"{name}   S = {profile.mean():.3f}",
+        )
+    for mark in marks:
+        ax.axvline(mark, color="0.3", lw=0.9, ls="--")
+    ax.set_xlabel("frequency (Hz)")
+    ax.set_ylabel(ylabel)
+    ax.set_ylim(bottom=0.0)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8.5, frameon=False)
+    ax.set_title(title, fontsize=10.5)
+    save_fig(fig, save_path)
+    return fig
+
+
+def plot_paired_values(
+    placebo: np.ndarray,
+    psilocybin: np.ndarray,
+    names: Sequence[str],
+    conditions: Sequence[str],
+    p_values: Sequence[float],
+    *,
+    value_label: str = "40 Hz value (pre-stimulus SD)",
+    title: str,
+    save_path: Optional[Path] = None,
+):
+    """Each participant's two conditions through each drawn mix, joined by a line.
+
+    :param placebo: ``(P, n)`` values through the (oriented) mixes.
+    :param psilocybin: ``(P, n)``.
+    :param conditions: The two condition names, Placebo first.
+    :param p_values: Each mix's p, shown in its title.
+    """
+    placebo = np.asarray(placebo, dtype=float)
+    psilocybin = np.asarray(psilocybin, dtype=float)
+    n = placebo.shape[1]
+    fig, axes = plt.subplots(
+        1, n, figsize=(0.6 + 2.5 * n, 4.0), layout="constrained", sharey=True
+    )
+    axes = np.atleast_1d(axes)
+    for ax, pl, ps, name, p in zip(axes, placebo.T, psilocybin.T, names, p_values):
+        up = pl > ps
+        for a, b, agrees in zip(pl, ps, up):
+            ax.plot(
+                [0, 1],
+                [a, b],
+                color=_PLUS_COLOR if agrees else _MINUS_COLOR,
+                alpha=0.6,
+                lw=1.0,
+                marker="o",
+                ms=3.5,
+            )
+        ax.plot([0, 1], [pl.mean(), ps.mean()], color="k", lw=2.6, marker="o", ms=6)
+        ax.axhline(0.0, color="0.5", lw=0.8)
+        ax.set_xticks([0, 1], list(conditions))
+        ax.set_xlim(-0.3, 1.3)
+        ax.set_title(
+            f"{name}\n{int(up.sum())}/{up.size} Pl > Ps, p = {p:.4f}", fontsize=9
+        )
+    axes[0].set_ylabel(value_label)
     fig.suptitle(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig

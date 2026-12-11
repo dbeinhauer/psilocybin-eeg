@@ -1,6 +1,6 @@
 #!/bin/bash
 #PBS -N PSILO_COMPONENT_COMBINATION_09
-#PBS -l walltime=0:20:00
+#PBS -l walltime=1:00:00
 #PBS -l select=1:ncpus=2:mem=100gb:scratch_local=100gb
 #PBS -m ae
 #PBS -j oe
@@ -20,6 +20,9 @@
 #       N_PCA=5; N_PCA=10 reads 29,524 mixes, use SIGNS=plus to keep it short)
 #   qsub -v BAND=30-50hz run_component_combination.pbs
 #       the gamma-band stores
+#   qsub -v CRITERION=tf_energy,DRAW_TOP=5 run_component_combination.pbs
+#       rank the mixes on the whole Placebo - Psilocybin TF map in 0-0.5 s and
+#       test the picks at 40 Hz (run_tf_energy.pbs is the dedicated job)
 #
 # PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
 #   RUNS       [tracks]  which stage-06b runs, any of: tracks (time-axis join),
@@ -34,6 +37,11 @@
 #   DRAW_TOP   [3]       the best this many mixes per grid cell and λ are drawn
 #   NULL       [1]       1: the selection-aware swap null and leave-one-out;
 #                        0: skip both
+#   CRITERION  [snr40]   snr40: the 40 Hz value; tf_energy: the energy of the
+#                        whole Placebo - Psilocybin TF map, the picks tested at
+#                        40 Hz (docs/analyses/09-component-combination/README.md)
+#   STIM       [0:0.5 0.2:0.5 for snr40, 0:0.5 for tf_energy]
+#                        stimulus windows 'lo:hi' in seconds
 # END USAGE
 #
 # WHAT IT DOES
@@ -49,6 +57,11 @@
 #      the best is taken, with its in-sample Wilcoxon, the exact swap null
 #      (all 2^P condition relabellings, the pick redone in each) and the
 #      leave-one-participant-out read.
+#   With CRITERION=tf_energy, step 2 instead reads every mix's onset-locked TF
+#   map at every bin and ranks the mixes in each STIM window by the energy of
+#   their Placebo - Psilocybin moderated paired t; the top mixes are tested
+#   one-sided at 40 Hz against a null that redoes that ranking under every
+#   relabelling. Its figures land under .../pca_<N>/tf_energy/<selection>/<window>/.
 #   3. Per grid cell and λ, its best DRAW_TOP mixes, titled by their combination,
 #      are read again at every frequency: the trial courses (time-resolved SNR)
 #      beside the binary ASSR mask, filter / pattern topomaps, and onset-averaged
@@ -60,6 +73,7 @@
 #
 # OUTPUT
 #   results/assr/component_combination__<variant>__<spectrum|band>__pca<N>{.csv,__best.csv,.npz}
+#   results/assr/component_combination_tf_energy__<variant>__<spectrum|band>__pca<N>{.csv,__best.csv,__top.csv,.npz}
 #   plots/09-component-combination/<Join>_ASSR/<spectrum>/<variant>/pca_<N>/
 #       <selection>/<window>/mix_landscape.png, selection_null__lambda_<λ>.png,
 #           leave_one_out__lambda_<λ>.png, and per λ lambda_<λ>__*:
@@ -123,7 +137,7 @@ echo "runs: $RUNS, PCA dimensions: $N_PCA, band: ${BAND:-broadband}, lambdas: $L
 
 # The runner heredoc below is quoted, so these are read from the container
 # environment at run time rather than substituted here.
-for NAME in RUNS N_PCA BAND LAMBDAS SIGNS DRAW_TOP NULL; do
+for NAME in RUNS N_PCA BAND LAMBDAS SIGNS DRAW_TOP NULL CRITERION STIM; do
     export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
 done
 
@@ -137,6 +151,13 @@ DATA_DIR="/mnt/data/processed"
 EXTRA=()
 [[ -n "${BAND:-}" ]] && EXTRA+=(--band "$BAND")
 [[ "${NULL:-1}" == "0" ]] && EXTRA+=(--no_null)
+CRITERION="${CRITERION:-snr40}"
+if [[ "$CRITERION" == "tf_energy" ]]; then
+    STIM="${STIM:-0:0.5}"
+else
+    STIM="${STIM:-0:0.5 0.2:0.5}"
+    EXTRA+=(--contrast_alternative greater)
+fi
 
 echo "=== component combination: ${RUNS:-tracks} at $(date) ==="
 python /mnt/scripts/run_component_combination.py \
@@ -147,9 +168,9 @@ python /mnt/scripts/run_component_combination.py \
     --lambdas ${LAMBDAS:-0} \
     --signs "${SIGNS:-both}" \
     --draw_top "${DRAW_TOP:-3}" \
+    --criterion "$CRITERION" \
     --halfwidths 0 5 \
-    --stimulus_intervals 0:0.5 0.2:0.5 \
-    --contrast_alternative greater \
+    --stimulus_intervals $STIM \
     "${EXTRA[@]}" \
     --store_dir "$DATA_DIR" \
     --wavelet_data_dir "$DATA_DIR" \
