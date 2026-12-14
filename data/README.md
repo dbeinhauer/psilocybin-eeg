@@ -31,7 +31,9 @@ data/
 │       ├── original_music_annotation/  # Labellers' spreadsheets (.xlsx), the source
 │       ├── events_CLASSIC.csv          # Generated: scripts/run_music_labels_export.py
 │       └── events_PSYTRANCE.csv        # Generated: scripts/run_music_labels_export.py
-└── excluded_participants/   # Exclusion CSVs with explanations
+├── excluded_participants/   # Exclusion CSVs with explanations
+│   └── psilo_music.csv
+└── recording_notes/         # Notes on odd but usable (or already excluded) recordings
     └── psilo_music.csv
 ```
 
@@ -81,3 +83,17 @@ categories are defined in `src.definitions.fields.ExclusionCategories`:
 | `bad_power_spectrum` | Abnormal power spectrum (bad data quality) |
 | `missing_trials` | Some of the trials are missing for the participant |
 | `incomplete_music` | Recording starts after the music starts or ends before it ends, so no pre-/post-music margin |
+
+## Recording Notes
+
+`recording_notes/<experiment>.csv` records what is odd about a recording, whether or not
+it is excluded. No code reads it: it is the record of why a recording is in or out.
+It is semicolon-delimited, with the exclusion CSV's columns plus `detail` (free text,
+so no semicolons): `participant_id;condition;music_type;filename;note;detail`.
+
+| Note | Meaning |
+|------|---------|
+| `inverted_tag` | The TAG carries the music with inverted polarity. The time alignment detects this and aligns the recording on the mirrored waveform, so it is **not** excluded. |
+| `no_music_on_tag` | The TAG does not carry the music either way up. Excluded as `bad_music`. |
+
+The evidence for both is in `notebooks/00-preprocessing/tag_inversion_inspection.ipynb`.

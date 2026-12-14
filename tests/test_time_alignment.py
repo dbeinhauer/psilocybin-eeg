@@ -97,6 +97,20 @@ class TestTimeAligner:
         _, crop_end = aligner.get_crop_indices_for_signal(aligner.shifts[0])
         assert crop_end == len(shifted_tags[0].tag_signal) - 1
 
+    @pytest.mark.parametrize("flip", [2, 1])
+    def test_inverted_tag_aligned_and_flagged(self, shifted_tags, flip):
+        """An upside-down TAG keeps its shift; flipping the reference is caught too."""
+        shifted_tags[flip].tag_signal = -shifted_tags[flip].tag_signal
+        aligner = TimeAligner(shifted_tags, sfreq=250.0)
+        np.testing.assert_array_equal(aligner.shifts, [-10, 0, 10])
+        expected = [False, False, False]
+        expected[flip] = True
+        np.testing.assert_array_equal(aligner.inverted, expected)
+
+    def test_upright_tags_not_flagged(self, shifted_tags):
+        aligner = TimeAligner(shifted_tags, sfreq=250.0)
+        assert not aligner.inverted.any()
+
     def test_get_crop_indices_for_signal(self, aligned_tags):
         aligner = TimeAligner(aligned_tags, sfreq=250.0)
         crop_start, crop_end = aligner.get_crop_indices_for_signal(shift=0)

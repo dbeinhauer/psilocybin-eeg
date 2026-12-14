@@ -50,6 +50,9 @@ consequential difference between them.
   hand-labelled music events (beats, kicks, sections, `data/events/psilo_music/events_<MusicType>.csv`) on
   that clock and writes `<Condition>_<MusicType>.music_events.csv` next to the
   concatenated arrays (`music_label_alignment.ipynb` shows how the offset is found).
+  A TAG recorded upside down (PSI036 B PSYTRANCE) correlates negatively at the true
+  lag, so each pair is scored by the correlation's magnitude and such a TAG is aligned
+  on its mirrored waveform and reported (`tag_inversion_inspection.ipynb`).
 - **`assr`** has no TAG channel. Timing comes from `fam+` **annotations**, and those are
   systematically late: `scripts/run_stimulus_alignment.py`.
 

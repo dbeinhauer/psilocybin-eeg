@@ -18,7 +18,9 @@ be selected later.
 Before anything is written, the music is located in every recording's TAG
 (:func:`~src.preprocessing.music_labels.music_margins`). The crop is refused if the
 recordings disagree on where the music is, or if it would keep less than
-``--music_margin_sec`` before or after the music.
+``--music_margin_sec`` before or after the music. A TAG recorded with inverted
+polarity is aligned on its mirrored waveform and named in the output
+(:attr:`~src.preprocessing.time_alignment.TimeAligner.inverted`).
 
 After the crop, the hand-labelled music events (beats, kicks, sections) are written on
 the shared clock as ``<Condition>_<MusicType>.music_events.csv`` next to the
@@ -100,6 +102,12 @@ if __name__ == "__main__":
         f"{margins['crop_pre_s'].min():.2f} s before and "
         f"{margins['crop_post_s'].min():.2f} s after it."
     )
+    inverted = [
+        tag.filename
+        for tag, flag in zip(time_aligner.all_tags, time_aligner.inverted)
+        if flag
+    ]
+    print(f"TAGs aligned with inverted polarity: {inverted or 'none'}")
     dataset_handler.crop_all_raw_to_alignment(time_aligner)
 
     # One offset for the whole music type: check_music_margins has already refused a
