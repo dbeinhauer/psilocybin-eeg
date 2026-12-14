@@ -17,12 +17,9 @@ a :class:`Procedure`, which combines a selection space, a criterion and a kind:
   the 40 Hz value both are signed means. On a map both are an *energy*: the mean
   moderated t² over the map's pixels, of the paired Pl − Ps t or of the one-sample
   Placebo t (against 0, no change from baseline). An energy is unsigned.
-* **kind** — ``binary`` (the enumerated sign vectors), ``single`` (one component,
-  ``±e_k``: the best single CC) or ``continuous`` (any direction,
+* **kind** — ``single`` (one component, ``±e_k``: the best single CC), ``binary``
+  (the enumerated sign vectors) or ``continuous`` (any direction,
   :func:`~src.analysis.component_combination.maximise_direction`).
-
-Beside them, :meth:`Procedure.first_component` makes no selection: it always picks
-CC 1, the component CorrCA ranks first, as the reference every selection must beat.
 
 Every pick is tested twice at 40 Hz, one-sided, each test against its own *null*
 (:data:`NULLS`, :func:`tested_t`):
@@ -51,24 +48,12 @@ from src.analysis import component_combination as cc
 
 SPACES: tuple[str, ...] = ("40hz", "onset", "whole")
 CRITERIA: tuple[str, ...] = ("separation", "snr")
-KINDS: tuple[str, ...] = ("binary", "single", "continuous")
-
-#: The space and criterion of the pick no criterion makes (CC 1).
-FIXED: str = "fixed"
-NO_CRITERION: str = "none"
+#: In the order the tables and figures show them: fewest degrees of freedom first.
+KINDS: tuple[str, ...] = ("single", "binary", "continuous")
 
 #: Short names for tables, legends and titles.
-SPACE_LABELS = {
-    "40hz": "40 Hz",
-    "onset": "TF onset",
-    "whole": "TF whole",
-    FIXED: "Fixed",
-}
-CRITERION_LABELS = {
-    "separation": "Pl−Ps",
-    "snr": "Placebo SNR",
-    NO_CRITERION: "no selection",
-}
+SPACE_LABELS = {"40hz": "40 Hz", "onset": "TF onset", "whole": "TF whole"}
+CRITERION_LABELS = {"separation": "Pl−Ps", "snr": "Placebo SNR"}
 
 #: The two tests and their relabellings: ``separation`` swaps a participant's
 #: conditions, ``snr`` negates their Placebo.
@@ -87,7 +72,7 @@ class Procedure:
     """One way of picking a mix.
 
     :param cell: Where the criterion reads: ``(selection, window)`` for ``40hz``,
-        ``(window,)`` for ``onset``, ``()`` for ``whole`` and the fixed CC 1.
+        ``(window,)`` for ``onset``, ``()`` for ``whole``.
     """
 
     space: str
@@ -95,20 +80,7 @@ class Procedure:
     kind: str
     cell: tuple[str, ...]
 
-    @classmethod
-    def first_component(cls) -> Procedure:
-        """CC 1, picked whatever the data: no selection to pay for."""
-        return cls(FIXED, NO_CRITERION, "single", ())
-
-    @property
-    def fixed(self) -> bool:
-        return self.space == FIXED
-
     def __post_init__(self) -> None:
-        if self.fixed:
-            if (self.criterion, self.kind, self.cell) != (NO_CRITERION, "single", ()):
-                raise ValueError("the fixed procedure is CC 1 alone.")
-            return
         if self.space not in SPACES:
             raise ValueError(f"space must be one of {SPACES}; got {self.space!r}.")
         if self.criterion not in CRITERIA:
@@ -118,14 +90,11 @@ class Procedure:
 
     @property
     def signed(self) -> bool:
-        """A 40 Hz criterion sets the pick's sign; an energy does not, nor does the
-        fixed CC 1, whose sign CorrCA leaves arbitrary."""
+        """A 40 Hz criterion sets the pick's sign; an energy does not."""
         return self.space == "40hz"
 
     @property
     def label(self) -> str:
-        if self.fixed:
-            return "CC 1 (no selection)"
         return (
             f"{SPACE_LABELS[self.space]} · {CRITERION_LABELS[self.criterion]} · "
             f"{self.kind}"
@@ -133,10 +102,7 @@ class Procedure:
 
     @property
     def key(self) -> str:
-        """``space__criterion__kind`` (``fixed__cc1`` for CC 1), for file and column
-        names."""
-        if self.fixed:
-            return f"{FIXED}__cc1"
+        """``space__criterion__kind``, for file and column names."""
         return f"{self.space}__{self.criterion}__{self.kind}"
 
 
@@ -416,13 +382,8 @@ def pick(
         observed data.
     :param null: How *flips* relabels (:func:`_relabel`).
     :return: ``(weights, score)`` — ``(K,)`` with the largest ``|c_k|`` 1 (a binary
-        or single pick is its sign vector), and the criterion's value (NaN for the
-        fixed CC 1).
+        or single pick is its sign vector), and the criterion's value.
     """
-    if procedure.fixed:
-        weights = np.zeros(data.sign_vectors.shape[1])
-        weights[0] = 1.0
-        return weights, float("nan")
     if procedure.kind in ("binary", "single"):
         # A signed criterion picks from both signs of every mix, an energy from the
         # canonical half; a single pick from those tables' one-member rows.

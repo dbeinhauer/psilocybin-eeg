@@ -11,15 +11,15 @@ and which best separates Placebo from Psilocybin? Each pick is made by one proce
 * **criterion** — ``separation`` (Placebo − Psilocybin) or ``snr`` (Placebo alone): a
   signed mean on the 40 Hz value, the energy (mean moderated t² over the map) of the
   paired or the one-sample t on a map;
-* **kind** — ``binary`` (the enumerated sign vectors), ``single`` (the best one
-  component, ``±e_k``) or ``continuous`` (any direction ``c ∈ [−1, 1]^K``, screened and
+* **kind** — ``single`` (the best one component, ``±e_k``), ``binary`` (the enumerated
+  sign vectors) or ``continuous`` (any direction ``c ∈ [−1, 1]^K``, screened and
   refined).
 
-Beside them, every job reads **CC 1** (``fixed__cc1``), picked with no selection: the
-reference every selection has to beat. Its nulls keep it fixed, reoriented under each
-relabelling by its pooled 40 Hz response, as CorrCA leaves its sign arbitrary.
+The tables and figures list each space's picks goal by goal (Pl − Ps, then Placebo
+SNR), single, binary, continuous within each; the drawn picks are one row per goal.
 
-Every pick is tested twice at 40 Hz (each ``--halfwidths`` selection, each window),
+Every pick is tested twice at 40 Hz (each ``--halfwidths`` selection, the 40 Hz bin
+alone by default; each window),
 one-sided, an energy pick first oriented by its pooled 40 Hz response (``--nulls``):
 
 * ``separation`` — the paired t of Placebo − Psilocybin against condition swaps
@@ -147,9 +147,9 @@ def _spaces_token(args: argparse.Namespace) -> str:
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Stage 09: every way of picking a CorrCA mix (40 Hz value, onset "
-        "TF energy, whole-recording TF energy; Pl − Ps or Placebo SNR; binary, single "
-        "component or continuous; and CC 1 with no selection), each tested at 40 Hz "
-        "with its selection redone under every relabelling.",
+        "TF energy, whole-recording TF energy; Pl − Ps or Placebo SNR; single "
+        "component, binary or continuous), each tested at 40 Hz with its selection "
+        "redone under every relabelling.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     stored = parser.add_argument_group("the stored decomposition to read")
@@ -190,8 +190,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=list(pc.KINDS),
         choices=list(pc.KINDS),
-        help="binary: the best sign vector; single: the best one component; "
-        "continuous: the best direction. CC 1 is read whatever this selects.",
+        help="single: the best one component; binary: the best sign vector; "
+        "continuous: the best direction.",
     )
     picks.add_argument(
         "--signs",
@@ -222,7 +222,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--halfwidths",
         type=float,
         nargs="+",
-        default=[0.0, iva_quality.TF_ANCHOR_HALFWIDTH_HZ],
+        default=[0.0],
+        help="Half-widths (Hz) of the tested selections around --center_freq: 0 is "
+        "the 40 Hz bin alone.",
     )
     test.add_argument(
         "--stimulus_intervals",
@@ -350,7 +352,7 @@ def _procedures(args: argparse.Namespace, ctx: _StoreContext) -> list[pc.Procedu
         for cell in cells[space]
         for criterion in args.criteria
         for kind in args.kinds
-    ] + [pc.Procedure.first_component()]
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -526,7 +528,7 @@ def run_store(
                 for j, proc in enumerate(procedures)
                 if (proc.space == "40hz" and proc.cell == (selection, window))
                 or (proc.space == "onset" and proc.cell == (window,))
-                or proc.space in ("whole", pc.FIXED)
+                or proc.space == "whole"
             ]
             cell_rows = []
             for j in applicable:
@@ -813,10 +815,12 @@ def _draw(
 
         # Per space: its picks' t maps on the window's onset map, and the drawn mixes.
         onset_key = ("onset", window)
-        for space in [*args.spaces, pc.FIXED]:
+        for space in args.spaces:
             space_rows = rows[rows["space"] == space]
             if space_rows.empty:
                 continue
+            # One row per goal when both are drawn: the table is goal by goal.
+            n_cols = len(args.kinds) if space_rows["criterion"].nunique() > 1 else None
             keys = [_weights_key(weights[p]) for p in space_rows["procedure"]]
             names = [
                 f"{pc.CRITERION_LABELS[c]}, {k}: {m}"
@@ -838,6 +842,12 @@ def _draw(
                         panel_names,
                         space_rows[f"energy_{criterion}_onset"].to_numpy(),
                         score_label="energy",
+                        colorbar_label=(
+                            "moderated paired t (Pl − Ps)"
+                            if criterion == "separation"
+                            else "moderated one-sample t (Placebo)"
+                        ),
+                        n_cols=n_cols,
                         title=f"{pc.SPACE_LABELS[space]} picks, "
                         f"{'paired Pl − Ps' if criterion == 'separation' else 'one-sample Placebo'}"
                         f" moderated t on the trial-mean onset map — {cell_tag}",
@@ -858,6 +868,7 @@ def _draw(
                     score_name=f"{selection} paired t, Pl − Ps",
                     alternative="greater",
                     names=names,
+                    n_cols=n_cols,
                 )
             )
 
@@ -892,23 +903,24 @@ def _marks(
     x: str,
     y: str,
 ) -> tuple[dict[str, int], dict[str, tuple[float, float]]]:
-    """A pick that is one of the table's mixes becomes a star, any other a diamond."""
+    """A pick that is one of the table's mixes becomes a star, any other a diamond.
+    A single-component pick is left to the ring every single component has."""
     stars, points = {}, {}
     for _, row in rows.iterrows():
+        if row["kind"] == "single":
+            continue
         w = weights[row["procedure"]]
         match = np.flatnonzero(np.all(np.isclose(table_vectors, w[None, :]), axis=1))
-        if row["space"] == pc.FIXED:
-            label = "CC 1"
-        else:
-            label = (
-                f"{pc.SPACE_LABELS[row['space']]} "
-                f"{pc.CRITERION_LABELS[row['criterion']]}"
-                + (" (single)" if row["kind"] == "single" else "")
-            )
+        label = (
+            f"{pc.SPACE_LABELS[row['space']]} {pc.CRITERION_LABELS[row['criterion']]}"
+        )
         if match.size:
             stars[label] = int(match[0])
         elif x in row and y in row:
-            points[f"{label} (cont.)"] = (float(row[x]), float(row[y]))
+            points[f"{label} (cont.): {row['members']}"] = (
+                float(row[x]),
+                float(row[y]),
+            )
     return stars, points
 
 

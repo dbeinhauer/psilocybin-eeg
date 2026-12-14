@@ -1078,6 +1078,8 @@ class _DrawSpec:
     alternative: str
     #: Each mix's title, ``"<short name>: <members>"``; default ``"Mix r: ..."``.
     names: list[str] | None = None
+    #: Panels per row of the topomaps and trial courses; default each plotter's own.
+    n_cols: int | None = None
 
 
 def _draw_40hz_mixes(
@@ -1257,6 +1259,7 @@ def _draw_40hz_mixes(
             f"Trial course of the top mixes — {cell_tag}\n{note}",
             cell_dir / f"{file_prefix}trial_course_by_source.png",
             mask_labels=reference,
+            ncols=spec.n_cols,
         )
         plot_participant_courses(
             course,
@@ -1293,6 +1296,7 @@ def _draw_40hz_mixes(
                 title=title,
                 panel_names=panel_names,
                 value_label="Pl−Ps",
+                n_cols=spec.n_cols,
                 save_path=cell_dir / f"{file_prefix}mixed_{kind}_topomap.png",
             )
             plt.close("all")

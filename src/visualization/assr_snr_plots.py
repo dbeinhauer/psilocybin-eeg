@@ -218,6 +218,7 @@ def plot_courses(
     mask_labels=MASK_LABELS,
     close=True,
     colors=None,
+    ncols=None,
 ):
     """Per-source epoch trial course, both conditions overlaid.
 
@@ -230,12 +231,13 @@ def plot_courses(
 
     The overlaid series are the keys of *course* named in *conditions*, coloured by
     *colors* (default :data:`CONDITION_COLORS`), so other series — methods, say — can
-    be overlaid instead. A ``None`` *contrast* drops the p-value box.
+    be overlaid instead. A ``None`` *contrast* drops the p-value box. *ncols* sets the
+    panels per row (default up to 4).
     """
     colors = CONDITION_COLORS if colors is None else colors
     by_source = None if contrast is None else contrast.set_index("source")
     n_src = len(labels)
-    ncols = min(4, n_src)
+    ncols = min(4 if ncols is None else ncols, n_src)
     nrows = int(np.ceil(n_src / ncols))
     fig, axes = plt.subplots(
         nrows,

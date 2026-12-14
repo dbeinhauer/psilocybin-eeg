@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Optional
 
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -21,7 +22,19 @@ from src.visualization.iva_quality_plots import safe_vlim, save_fig
 _PLUS_COLOR = "#0072B2"
 _MINUS_COLOR = "#D55E00"
 _BEST_COLOR = "#B8860B"
-_CONTINUOUS_COLOR = "#CC79A7"
+#: The landscape's picks, in fixed order (a validated categorical palette).
+_PICK_COLORS = (
+    "#257de0",
+    "#f47230",
+    "#00b894",
+    "#f2a600",
+    "#ee7fac",
+    "#008a17",
+    "#6a4ce2",
+    "#ec4647",
+)
+#: The cloud's grey ramp, smallest mix to largest.
+_CLOUD_GREYS = ("#c8c8c8", "#4a4a4a")
 
 
 def plot_mix_landscape(
@@ -36,7 +49,8 @@ def plot_mix_landscape(
     points: Optional[Mapping[str, tuple[float, float]]] = None,
     save_path: Optional[Path] = None,
 ):
-    """Every mix as a point, *x* against *y*; the single components ringed and named.
+    """Every mix as a point, *x* against *y*, on square axes; the single components
+    ringed and named, every pick numbered and described in the legend.
 
     With the defaults (``snr40``), a score ``separation + λ · SNR_Placebo`` is constant
     along a line of slope ``−λ``, so the best mix at ``λ`` is where such a line last
@@ -46,91 +60,114 @@ def plot_mix_landscape(
     :param table: One row per mix with ``mix``, ``members``, ``n_members``, *x* and
         *y* (e.g. one ``λ``'s rows of
         :func:`~src.analysis.component_combination.mix_table`).
-    :param best: A label (e.g. ``"λ=0"``) → the ``mix`` it picked, drawn as a star.
+    :param best: A label (e.g. ``"λ=0"``) → the ``mix`` it picked, drawn as a star;
+        the labels that picked one mix share its star and legend entry.
     :param points: A label → an ``(x, y)`` not in *table*, drawn as a diamond: e.g.
         the continuous-weight optimum, so the binary picks read against that ceiling.
     """
     by_mix = table.drop_duplicates("mix").set_index("mix")
-    fig, ax = plt.subplots(figsize=(7.2, 5.6), layout="constrained")
+    fig, ax = plt.subplots(figsize=(12.5, 6.4), layout="constrained")
+    ax.set_box_aspect(1)
+
+    # The cloud recedes: one grey step per mix size, darker for larger mixes.
     sizes = by_mix["n_members"].to_numpy()
-    cloud = ax.scatter(
-        by_mix[x],
-        by_mix[y],
-        c=sizes,
-        cmap="viridis",
-        s=14,
-        alpha=0.75,
-        lw=0,
+    n_max = max(2, int(sizes.max()))
+    greys = mcolors.LinearSegmentedColormap.from_list(
+        "mix_size", _CLOUD_GREYS
+    ).resampled(n_max)
+    norm = mcolors.BoundaryNorm(np.arange(0.5, n_max + 1.5), n_max)
+    cloud = ax.scatter(by_mix[x], by_mix[y], c=sizes, cmap=greys, norm=norm, s=16, lw=0)
+    fig.colorbar(
+        cloud,
+        ax=ax,
+        label="components in the mix",
+        ticks=np.arange(1, n_max + 1),
+        shrink=0.5,
     )
-    fig.colorbar(cloud, ax=ax, label="components in the mix")
     singles = by_mix[by_mix["n_members"] == 1]
     ax.scatter(
-        singles[x],
-        singles[y],
-        facecolor="none",
-        edgecolor="black",
-        s=70,
-        lw=1.1,
+        singles[x], singles[y], facecolor="none", edgecolor="black", s=70, lw=1.1
     )
     for _, row in singles.iterrows():
         ax.annotate(
             row["members"],
             (row[x], row[y]),
-            xytext=(5, -9),
+            xytext=(5, -10),
             textcoords="offset points",
             fontsize=8,
         )
-    # One star and one label per chosen mix, naming every label that picked it.
+
+    # One numbered mark per picked mix (star) or off-table point (diamond); the
+    # legend says which labels picked it. The number carries identity when the
+    # hues repeat past the palette.
     labels_of: dict[int, list[str]] = {}
     for label, mix in best.items():
         labels_of.setdefault(mix, []).append(label)
-    for mix, labels in labels_of.items():
-        row = by_mix.loc[mix]
-        ax.scatter(
-            row[x],
-            row[y],
-            marker="*",
-            s=220,
-            color=_BEST_COLOR,
-            edgecolor="black",
-            lw=0.8,
-            zorder=5,
+    marks = [
+        (
+            "*",
+            260,
+            by_mix.loc[mix, x],
+            by_mix.loc[mix, y],
+            f"{by_mix.loc[mix, 'members']}\n"
+            + "\n".join(f"   {label}" for label in labels),
         )
-        ax.annotate(
-            f"{', '.join(labels)}: {row['members']}",
-            (row[x], row[y]),
-            xytext=(8, 6),
-            textcoords="offset points",
-            fontsize=8.5,
-            fontweight="bold",
-        )
-    for label, (px, py) in (points or {}).items():
+        for mix, labels in labels_of.items()
+    ] + [
+        ("D", 80, px, py, label.replace(": ", "\n   ", 1))
+        for label, (px, py) in (points or {}).items()
+    ]
+    handles = []
+    for i, (marker, size, px, py, text) in enumerate(marks):
+        color = _PICK_COLORS[i % len(_PICK_COLORS)]
         ax.scatter(
             px,
             py,
-            marker="D",
-            s=90,
-            color=_CONTINUOUS_COLOR,
+            marker=marker,
+            s=size,
+            color=color,
             edgecolor="black",
             lw=0.8,
-            zorder=6,
+            zorder=5 if marker == "*" else 6,
         )
         ax.annotate(
-            label,
+            str(i + 1),
             (px, py),
-            xytext=(8, -12),
+            xytext=(7, 4),
             textcoords="offset points",
             fontsize=8.5,
             fontweight="bold",
-            color="#8B3A6B",
+            zorder=7,
         )
-    if points:
-        ax.margins(0.1)
+        handles.append(
+            plt.Line2D(
+                [],
+                [],
+                marker=marker,
+                ls="",
+                markersize=13 if marker == "*" else 8,
+                markerfacecolor=color,
+                markeredgecolor="black",
+                label=f"{i + 1}. {text}",
+            )
+        )
+    if handles:
+        fig.legend(
+            handles=handles,
+            loc="outside right center",
+            fontsize=8,
+            title="★ a binary mix picked\n◆ continuous weights\n○ a single CC",
+            title_fontsize=8,
+            alignment="left",
+            labelspacing=0.9,
+            frameon=False,
+        )
+    ax.margins(0.1)
     ax.axhline(0.0, color="0.5", lw=0.8)
     ax.axvline(0.0, color="0.5", lw=0.8)
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
-    ax.set_title(title, fontsize=10.5)
+    fig.suptitle(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig
 
@@ -285,20 +322,34 @@ def plot_t_maps(
     *,
     score_label: str = "S",
     xlabel: str = "time from onset (s)",
+    colorbar_label: str = "moderated paired t (Pl − Ps)",
+    n_cols: Optional[int] = None,
     title: str,
     save_path: Optional[Path] = None,
 ):
-    """The t map of each drawn mix, Placebo − Psilocybin, one shared colour scale.
+    """The t map of each drawn mix, one shared colour scale.
 
     :param t_maps: ``(n, F, W)`` t, signed for each (oriented) mix.
     :param scores: Each mix's score, shown in its title as ``<score_label> = ...``.
+    :param n_cols: Panels per row; default all in one row.
     """
     t_maps = np.asarray(t_maps, dtype=float)
     n = t_maps.shape[0]
     vlim = safe_vlim(t_maps)
+    n_cols = n if n_cols is None else min(n_cols, n)
+    n_rows = -(-n // n_cols)
     fig, axes = plt.subplots(
-        1, n, figsize=(0.4 + 3.6 * n, 3.6), layout="constrained", squeeze=False
+        n_rows,
+        n_cols,
+        figsize=(0.4 + 3.6 * n_cols, 3.6 * n_rows),
+        layout="constrained",
+        squeeze=False,
+        sharex=True,
+        sharey=True,
     )
+    flat = axes.ravel()
+    for ax in flat[n:]:
+        ax.axis("off")
     freqs = np.asarray(freqs, dtype=float)
     times = np.asarray(times, dtype=float)
     # Pixel centres on the samples.
@@ -306,7 +357,7 @@ def plot_t_maps(
     df = (freqs[-1] - freqs[0]) / max(freqs.size - 1, 1) / 2
     extent = [times[0] - dt, times[-1] + dt, freqs[0] - df, freqs[-1] + df]
     image = None
-    for ax, t, name, score in zip(axes[0], t_maps, names, scores):
+    for ax, t, name, score in zip(flat, t_maps, names, scores):
         image = ax.imshow(
             t,
             origin="lower",
@@ -318,10 +369,12 @@ def plot_t_maps(
             interpolation="nearest",
         )
         ax.set_title(f"{name}\n{score_label} = {score:.3f}", fontsize=9)
+    for ax in axes[-1]:
         ax.set_xlabel(xlabel)
-    axes[0, 0].set_ylabel("frequency (Hz)")
-    bar = fig.colorbar(image, ax=axes[0].tolist(), shrink=0.9)
-    bar.set_label("moderated paired t (Pl − Ps)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("frequency (Hz)")
+    bar = fig.colorbar(image, ax=flat[:n].tolist(), shrink=0.9)
+    bar.set_label(colorbar_label)
     fig.suptitle(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig
@@ -418,9 +471,7 @@ def plot_paired_values(
 #: Colours of the two criteria in the pick comparison.
 _CRITERION_COLORS = {"separation": _PLUS_COLOR, "snr": _MINUS_COLOR}
 #: Markers of the kinds of pick.
-_KIND_MARKERS = {"binary": "s", "single": "^", "continuous": "D"}
-#: The colour of a pick made on no criterion (CC 1).
-_NO_CRITERION_COLOR = "0.3"
+_KIND_MARKERS = {"single": "^", "binary": "s", "continuous": "D"}
 
 
 def plot_pick_comparison(
@@ -470,7 +521,7 @@ def plot_pick_comparison(
     for k, (column, loo_column, xlabel, p_column, p_label) in enumerate(panels):
         ax, right = axes[2 * k], axes[2 * k + 1]
         for yi, (_, row) in zip(y, rows.iterrows()):
-            color = _CRITERION_COLORS.get(row["criterion"], _NO_CRITERION_COLOR)
+            color = _CRITERION_COLORS.get(row["criterion"], "0.3")
             marker = _KIND_MARKERS.get(row["kind"], "o")
             ax.scatter(row[column], yi, color=color, marker=marker, s=60, zorder=3)
             if loo_column in rows and np.isfinite(row[loo_column]):
@@ -491,22 +542,16 @@ def plot_pick_comparison(
         _p_bars(right, rows, y, p_column, alpha)
         right.set_xlabel(p_label)
     axes[0].set_yticks(y, rows["label"])
+    # A line between goals: each (space, criterion) group's kinds sit together.
+    group = [(r.get("space"), r["criterion"]) for _, r in rows.iterrows()]
+    for i in range(1, len(rows)):
+        if group[i] != group[i - 1]:
+            for ax in axes:
+                ax.axhline(y[i] + 0.5, color="0.55", lw=0.9)
     handles = [
         plt.Line2D([], [], color=c, marker="o", ls="", label=f"picked on {k}")
         for k, c in _CRITERION_COLORS.items()
-    ]
-    if not rows["criterion"].isin(list(_CRITERION_COLORS)).all():
-        handles.append(
-            plt.Line2D(
-                [],
-                [],
-                color=_NO_CRITERION_COLOR,
-                marker="o",
-                ls="",
-                label="no selection",
-            )
-        )
-    handles += [
+    ] + [
         plt.Line2D([], [], color="0.3", marker=m, ls="", label=k)
         for k, m in _KIND_MARKERS.items()
     ]
@@ -535,10 +580,7 @@ def _p_bars(
     ax.barh(
         y[finite],
         -np.log10(p[finite]),
-        color=[
-            _CRITERION_COLORS.get(c, _NO_CRITERION_COLOR)
-            for c in rows["criterion"][finite]
-        ],
+        color=[_CRITERION_COLORS.get(c, "0.3") for c in rows["criterion"][finite]],
         height=0.6,
     )
     for yi, value in zip(y[finite], p[finite]):

@@ -9,14 +9,14 @@
 # run_pick_comparison.pbs
 #   Every way of picking a CorrCA mix, compared and tested on one footing:
 #   the 40 Hz value, the onset TF energy and the whole-recording TF energy, each
-#   picking on Placebo SNR or on Placebo - Psilocybin, binary, single CC or
-#   continuous; and CC 1, picked with no selection, in every job.
+#   picking on Placebo SNR or on Placebo - Psilocybin, single CC, binary or
+#   continuous.
 #   READ-ONLY. Stage 09 (scripts/run_pick_comparison.py)
 #
 # USAGE   (bash run_pick_comparison.pbs --help prints this block)
 #   qsub run_pick_comparison.pbs
-#       the tracks run at N_PCA=5: every space, both criteria, both kinds, window
-#       0-0.5 s, 40 Hz bin and 35-45 Hz tests, all 4096 relabellings
+#       the tracks run at N_PCA=5: every space, both criteria, all three kinds, window
+#       0-0.5 s, the 40 Hz bin's test, all 4096 relabellings
 #   qsub -v N_PCA=3 run_pick_comparison.pbs
 #       another component count
 #   qsub -v SPACES="40hz onset" run_pick_comparison.pbs
@@ -66,8 +66,8 @@
 #      40 Hz value and maps follow exactly from these.
 #   2. Each procedure picks a mix: per space (40 Hz value / onset map / whole map),
 #      criterion (Placebo SNR / Pl - Ps; an energy, mean moderated t^2, on a map)
-#      and kind (binary sign vectors / one component / continuous weights in
-#      [-1, 1]^K). CC 1 is read beside them with no selection.
+#      and kind (one component / binary sign vectors / continuous weights in
+#      [-1, 1]^K).
 #   3. Every pick is tested one-sided at 40 Hz twice: Placebo > Psilocybin
 #      against condition swaps, and Placebo > 0 (SNR) against per-participant sign
 #      flips of Placebo. Each null redoes every procedure, the continuous searches
@@ -176,7 +176,7 @@ python /mnt/scripts/run_pick_comparison.py \
     --music_type ASSR \
     --n_pca "${N_PCA}" \
     --stimulus_intervals ${STIM} \
-    --halfwidths 0 5 \
+    --halfwidths 0 \
     --spaces ${SPACES} \
     --nulls ${NULLS} \
     --signs "${SIGNS}" \

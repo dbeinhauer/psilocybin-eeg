@@ -64,8 +64,9 @@ def plot_shared_topomaps(
     title: str = "Shared CorrCA topographies (pooled fit)",
     panel_names: Optional[Sequence[str]] = None,
     value_label: str = "ISC",
+    n_cols: Optional[int] = None,
 ):
-    """One row of shared channel maps, one column per component.
+    """Shared channel maps, one panel per component: one row, or rows of *n_cols*.
 
     Draws the forward patterns by default; the filters (``CorrcaResult.filters.T``)
     go through the same layout with their own *title*. Each panel is on its own
@@ -90,6 +91,7 @@ def plot_shared_topomaps(
     :param panel_names: Per map (indexed like *patterns*), its panel name; default
         ``"CC k"``.
     :param value_label: What *isc* holds, named in each panel title.
+    :param n_cols: Panels per row; default all in one row.
     :return: The figure, or ``None`` when *comp_indices* is empty.
     """
     from mne.viz import plot_topomap
@@ -98,19 +100,24 @@ def plot_shared_topomaps(
     if not comp_indices:
         return None
     topo_info = topo_info_subset(info, n_channels)
+    n_cols = len(comp_indices) if n_cols is None else min(n_cols, len(comp_indices))
+    n_rows = -(-len(comp_indices) // n_cols)
     fig, axes = plt.subplots(
-        1,
-        len(comp_indices),
-        figsize=(2.4 * len(comp_indices), 3.0),
+        n_rows,
+        n_cols,
+        figsize=(2.4 * n_cols, 3.0 * n_rows),
         squeeze=False,
         layout="constrained",
     )
+    axes = axes.ravel()
+    for ax in axes[len(comp_indices) :]:
+        ax.axis("off")
     for j, k in enumerate(comp_indices):
         vlim = safe_vlim(patterns[k])
         plot_topomap(
             patterns[k],
             topo_info,
-            axes=axes[0, j],
+            axes=axes[j],
             show=False,
             cmap=cmap,
             vlim=(-vlim, vlim),
@@ -118,7 +125,7 @@ def plot_shared_topomaps(
             image_interp=image_interp,
         )
         name = f"{COMPONENT_PREFIX} {k + 1}" if panel_names is None else panel_names[k]
-        axes[0, j].set_title(
+        axes[j].set_title(
             f"{name}\n{value_label} {isc[k]:.3f}  (|max| {vlim:.3g})",
             fontsize=8,
         )

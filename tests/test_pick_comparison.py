@@ -196,15 +196,3 @@ def test_the_single_pick_is_the_best_one_component(space, criterion):
     assert np.isclose(score, scores.max())
     binary = pc.pick(pc.Procedure(space, criterion, "binary", cell), data)
     assert binary[1] >= score - 1e-12
-
-
-def test_cc1_is_picked_whatever_the_relabelling():
-    data = _data(10, shift=np.array([0.0, 0.9, 0.0]))
-    procedure = pc.Procedure.first_component()
-    assert not procedure.signed and procedure.key == "fixed__cc1"
-    for flips in cc.swap_patterns(P)[::97]:
-        weights, score = pc.pick(procedure, data, flips, "snr")
-        np.testing.assert_array_equal(weights, np.eye(K)[0])
-        assert np.isnan(score)
-    with pytest.raises(ValueError):
-        pc.Procedure(pc.FIXED, "snr", "single", ())

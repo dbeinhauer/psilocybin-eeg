@@ -38,9 +38,10 @@ Placebo 40 Hz value (in-sample ceilings, read exactly from per-trial component
 statistics) and mark them beside the binary picks (`--no_continuous` skips them).
 `scripts/run_pick_comparison.py` (`run_pick_comparison.pbs`, `src/analysis/pick_comparison.py`)
 compares every pick on one footing: picked on the 40 Hz value, the trial-mean onset TF
-map or the whole-recording map, by Placebo SNR or Pl − Ps, binary, single CC or
-continuous, plus CC 1 with no selection, each tested at 40 Hz for Placebo > 0
-(Placebo sign flips) and Pl > Ps (condition swaps), with the procedure redone under every relabelling of each null (parallel workers).
+map or the whole-recording map, by Placebo SNR or Pl − Ps, single CC, binary or
+continuous, each tested at 40 Hz for Placebo > 0 (Placebo sign flips) and Pl > Ps
+(condition swaps), with the procedure redone under every relabelling of each null
+(parallel workers).
 
 ## Environment
 
