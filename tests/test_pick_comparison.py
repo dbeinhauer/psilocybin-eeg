@@ -175,3 +175,36 @@ def test_a_planted_placebo_response_passes_the_snr_null():
         picks, flips, *data.values[("40Hz", "w")], orient=False, null="snr"
     )
     assert pc.joint_p(t) < 0.05
+
+
+@pytest.mark.parametrize("space", ["40hz", "onset"])
+@pytest.mark.parametrize("criterion", pc.CRITERIA)
+def test_the_single_pick_is_the_best_one_component(space, criterion):
+    data = _data(9, shift=np.array([0.2, -0.7, 0.1]))
+    cell = ("40Hz", "w") if space == "40hz" else ("w",)
+    weights, score = pc.pick(pc.Procedure(space, criterion, "single", cell), data)
+    assert np.count_nonzero(weights) == 1 and np.abs(weights).max() == 1.0
+    singles = np.concatenate([np.eye(K), -np.eye(K)]) if space == "40hz" else np.eye(K)
+    if space == "40hz":
+        scores = pc.value_criterion(
+            *(s.values(singles) for s in data.values[cell]), criterion
+        )
+    else:
+        scores = pc.map_energy(
+            *(s.maps(singles) for s in data.maps[("onset", *cell)]), criterion
+        )
+    assert np.isclose(score, scores.max())
+    binary = pc.pick(pc.Procedure(space, criterion, "binary", cell), data)
+    assert binary[1] >= score - 1e-12
+
+
+def test_cc1_is_picked_whatever_the_relabelling():
+    data = _data(10, shift=np.array([0.0, 0.9, 0.0]))
+    procedure = pc.Procedure.first_component()
+    assert not procedure.signed and procedure.key == "fixed__cc1"
+    for flips in cc.swap_patterns(P)[::97]:
+        weights, score = pc.pick(procedure, data, flips, "snr")
+        np.testing.assert_array_equal(weights, np.eye(K)[0])
+        assert np.isnan(score)
+    with pytest.raises(ValueError):
+        pc.Procedure(pc.FIXED, "snr", "single", ())

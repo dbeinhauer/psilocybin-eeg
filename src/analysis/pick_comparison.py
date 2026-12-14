@@ -17,8 +17,12 @@ a :class:`Procedure`, which combines a selection space, a criterion and a kind:
   the 40 Hz value both are signed means. On a map both are an *energy*: the mean
   moderated t² over the map's pixels, of the paired Pl − Ps t or of the one-sample
   Placebo t (against 0, no change from baseline). An energy is unsigned.
-* **kind** — ``binary`` (the enumerated sign vectors) or ``continuous`` (any direction,
+* **kind** — ``binary`` (the enumerated sign vectors), ``single`` (one component,
+  ``±e_k``: the best single CC) or ``continuous`` (any direction,
   :func:`~src.analysis.component_combination.maximise_direction`).
+
+Beside them, :meth:`Procedure.first_component` makes no selection: it always picks
+CC 1, the component CorrCA ranks first, as the reference every selection must beat.
 
 Every pick is tested twice at 40 Hz, one-sided, each test against its own *null*
 (:data:`NULLS`, :func:`tested_t`):
@@ -47,11 +51,24 @@ from src.analysis import component_combination as cc
 
 SPACES: tuple[str, ...] = ("40hz", "onset", "whole")
 CRITERIA: tuple[str, ...] = ("separation", "snr")
-KINDS: tuple[str, ...] = ("binary", "continuous")
+KINDS: tuple[str, ...] = ("binary", "single", "continuous")
+
+#: The space and criterion of the pick no criterion makes (CC 1).
+FIXED: str = "fixed"
+NO_CRITERION: str = "none"
 
 #: Short names for tables, legends and titles.
-SPACE_LABELS = {"40hz": "40 Hz", "onset": "TF onset", "whole": "TF whole"}
-CRITERION_LABELS = {"separation": "Pl−Ps", "snr": "Placebo SNR"}
+SPACE_LABELS = {
+    "40hz": "40 Hz",
+    "onset": "TF onset",
+    "whole": "TF whole",
+    FIXED: "Fixed",
+}
+CRITERION_LABELS = {
+    "separation": "Pl−Ps",
+    "snr": "Placebo SNR",
+    NO_CRITERION: "no selection",
+}
 
 #: The two tests and their relabellings: ``separation`` swaps a participant's
 #: conditions, ``snr`` negates their Placebo.
@@ -70,7 +87,7 @@ class Procedure:
     """One way of picking a mix.
 
     :param cell: Where the criterion reads: ``(selection, window)`` for ``40hz``,
-        ``(window,)`` for ``onset``, ``()`` for ``whole``.
+        ``(window,)`` for ``onset``, ``()`` for ``whole`` and the fixed CC 1.
     """
 
     space: str
@@ -78,7 +95,20 @@ class Procedure:
     kind: str
     cell: tuple[str, ...]
 
+    @classmethod
+    def first_component(cls) -> Procedure:
+        """CC 1, picked whatever the data: no selection to pay for."""
+        return cls(FIXED, NO_CRITERION, "single", ())
+
+    @property
+    def fixed(self) -> bool:
+        return self.space == FIXED
+
     def __post_init__(self) -> None:
+        if self.fixed:
+            if (self.criterion, self.kind, self.cell) != (NO_CRITERION, "single", ()):
+                raise ValueError("the fixed procedure is CC 1 alone.")
+            return
         if self.space not in SPACES:
             raise ValueError(f"space must be one of {SPACES}; got {self.space!r}.")
         if self.criterion not in CRITERIA:
@@ -88,11 +118,14 @@ class Procedure:
 
     @property
     def signed(self) -> bool:
-        """A 40 Hz criterion sets the pick's sign; an energy does not."""
+        """A 40 Hz criterion sets the pick's sign; an energy does not, nor does the
+        fixed CC 1, whose sign CorrCA leaves arbitrary."""
         return self.space == "40hz"
 
     @property
     def label(self) -> str:
+        if self.fixed:
+            return "CC 1 (no selection)"
         return (
             f"{SPACE_LABELS[self.space]} · {CRITERION_LABELS[self.criterion]} · "
             f"{self.kind}"
@@ -100,7 +133,10 @@ class Procedure:
 
     @property
     def key(self) -> str:
-        """``space__criterion__kind``, for file and column names."""
+        """``space__criterion__kind`` (``fixed__cc1`` for CC 1), for file and column
+        names."""
+        if self.fixed:
+            return f"{FIXED}__cc1"
         return f"{self.space}__{self.criterion}__{self.kind}"
 
 
@@ -360,6 +396,14 @@ def _map_key(procedure: Procedure) -> tuple[str, ...]:
     return (procedure.space, *procedure.cell)
 
 
+def _single_rows(vectors: np.ndarray) -> np.ndarray:
+    """The rows of *vectors* with one member: the single components."""
+    rows = np.flatnonzero(np.count_nonzero(vectors, axis=1) == 1)
+    if rows.size == 0:
+        raise ValueError("the binary mixes hold no single component.")
+    return rows
+
+
 def pick(
     procedure: Procedure,
     data: PickData,
@@ -372,16 +416,35 @@ def pick(
         observed data.
     :param null: How *flips* relabels (:func:`_relabel`).
     :return: ``(weights, score)`` — ``(K,)`` with the largest ``|c_k|`` 1 (a binary
-        pick is its sign vector), and the criterion's value.
+        or single pick is its sign vector), and the criterion's value (NaN for the
+        fixed CC 1).
     """
-    if procedure.space == "40hz":
-        if procedure.kind == "binary":
+    if procedure.fixed:
+        weights = np.zeros(data.sign_vectors.shape[1])
+        weights[0] = 1.0
+        return weights, float("nan")
+    if procedure.kind in ("binary", "single"):
+        # A signed criterion picks from both signs of every mix, an energy from the
+        # canonical half; a single pick from those tables' one-member rows.
+        if procedure.signed:
+            vectors = data.signed_vectors
             placebo, psilocybin = data.binary_values[procedure.cell]
-            scores = value_criterion(
-                placebo, psilocybin, procedure.criterion, flips, null
+            criterion = value_criterion
+        else:
+            vectors = data.sign_vectors
+            placebo, psilocybin = data.binary_maps[_map_key(procedure)]
+            criterion = map_energy
+        if procedure.kind == "single":
+            rows = _single_rows(vectors)
+            vectors, placebo, psilocybin = (
+                vectors[rows],
+                placebo[:, rows],
+                psilocybin[:, rows],
             )
-            best = int(np.argmax(scores))
-            return data.signed_vectors[best].astype(float), float(scores[best])
+        scores = criterion(placebo, psilocybin, procedure.criterion, flips, null)
+        best = int(np.argmax(scores))
+        return vectors[best].astype(float), float(scores[best])
+    if procedure.space == "40hz":
         stats = data.values[procedure.cell]
 
         def score(w: np.ndarray) -> np.ndarray:
@@ -391,13 +454,7 @@ def pick(
 
         starts, block = data.signed_vectors, 512
     else:
-        key = _map_key(procedure)
-        if procedure.kind == "binary":
-            placebo, psilocybin = data.binary_maps[key]
-            scores = map_energy(placebo, psilocybin, procedure.criterion, flips, null)
-            best = int(np.argmax(scores))
-            return data.sign_vectors[best].astype(float), float(scores[best])
-        stats = data.maps[key]
+        stats = data.maps[_map_key(procedure)]
 
         def score(w: np.ndarray) -> np.ndarray:
             return map_energy(

@@ -16,7 +16,7 @@ A mix's forward pattern is the same signed mean of the components' patterns.
 | Rank, test and draw the mixes by the 40 Hz value (`snr40`) | `scripts/run_component_combination.py` | `run_component_combination.pbs` |
 | Select on the whole TF map, test at 40 Hz (`tf_energy`) | `scripts/run_component_combination.py --criterion tf_energy` | `run_tf_energy.pbs` |
 | The continuous-weight ceilings: max Pl − Ps, max Placebo SNR (both criteria) | the same script; `--no_continuous` skips them | either job |
-| Every pick compared: 40 Hz / onset energy / whole energy × Placebo SNR / Pl − Ps × binary / continuous, each with its joint null | `scripts/run_pick_comparison.py` | `run_pick_comparison.pbs` |
+| Every pick compared: 40 Hz / onset energy / whole energy × Placebo SNR / Pl − Ps × binary / single CC / continuous, plus CC 1, each with its joint null | `scripts/run_pick_comparison.py` | `run_pick_comparison.pbs` |
 
 The script has two ranking criteria (`--criterion`).
 
@@ -291,8 +291,19 @@ Each pick is one weighting `c` of the K normalised filters, made by one procedur
 | **`onset`** (per window) | max energy of the paired t map | max energy of the one-sample Placebo t map |
 | **`whole`** (once) | the same, on the whole recording's binned map | the same |
 
-Each is made two ways: **binary** (the best sign vector) and **continuous** (the best
-direction in `[−1, 1]^K`). That gives 12 picks per test cell.
+Each is made three ways: **binary** (the best sign vector), **single** (the best one
+component, `±e_k` on the 40 Hz value, `e_k` on a map) and **continuous** (the best
+direction in `[−1, 1]^K`). Beside them, **CC 1** (`fixed__cc1`) is read with no
+selection at all: the component CorrCA ranks first, the reference every selection has
+to beat. That gives 19 picks per test cell.
+
+- **Single components.** The 40 Hz single picks are "the CC with the largest Placebo
+  value" and "the CC with the largest Pl − Ps". They are redone under every
+  relabelling like the others, so their p pays for choosing among K (or 2K signed)
+  components, much less than a binary pick pays for its `(3^K − 1) / 2` mixes.
+- **CC 1** makes no choice, so its nulls keep the pick fixed. CorrCA leaves a
+  component's sign arbitrary, so CC 1 is oriented like an energy pick, by its pooled
+  40 Hz response under each relabelling. Its `criterion_score` is empty.
 
 - **The 40 Hz value** is the stage's tested quantity: the median over trials of the
   stimulus-window mean (`TrialStatistics`, exact for any `c`).

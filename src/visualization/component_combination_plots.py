@@ -417,8 +417,10 @@ def plot_paired_values(
 
 #: Colours of the two criteria in the pick comparison.
 _CRITERION_COLORS = {"separation": _PLUS_COLOR, "snr": _MINUS_COLOR}
-#: Markers of the two kinds of pick.
-_KIND_MARKERS = {"binary": "s", "continuous": "D"}
+#: Markers of the kinds of pick.
+_KIND_MARKERS = {"binary": "s", "single": "^", "continuous": "D"}
+#: The colour of a pick made on no criterion (CC 1).
+_NO_CRITERION_COLOR = "0.3"
 
 
 def plot_pick_comparison(
@@ -468,7 +470,7 @@ def plot_pick_comparison(
     for k, (column, loo_column, xlabel, p_column, p_label) in enumerate(panels):
         ax, right = axes[2 * k], axes[2 * k + 1]
         for yi, (_, row) in zip(y, rows.iterrows()):
-            color = _CRITERION_COLORS.get(row["criterion"], "0.3")
+            color = _CRITERION_COLORS.get(row["criterion"], _NO_CRITERION_COLOR)
             marker = _KIND_MARKERS.get(row["kind"], "o")
             ax.scatter(row[column], yi, color=color, marker=marker, s=60, zorder=3)
             if loo_column in rows and np.isfinite(row[loo_column]):
@@ -492,7 +494,19 @@ def plot_pick_comparison(
     handles = [
         plt.Line2D([], [], color=c, marker="o", ls="", label=f"picked on {k}")
         for k, c in _CRITERION_COLORS.items()
-    ] + [
+    ]
+    if not rows["criterion"].isin(list(_CRITERION_COLORS)).all():
+        handles.append(
+            plt.Line2D(
+                [],
+                [],
+                color=_NO_CRITERION_COLOR,
+                marker="o",
+                ls="",
+                label="no selection",
+            )
+        )
+    handles += [
         plt.Line2D([], [], color="0.3", marker=m, ls="", label=k)
         for k, m in _KIND_MARKERS.items()
     ]
@@ -501,7 +515,9 @@ def plot_pick_comparison(
             [], [], color="0.3", marker="o", mfc="none", ls="", label="held out (LOO)"
         )
     )
-    fig.legend(handles=handles, loc="outside lower center", ncol=5, fontsize=8.5)
+    fig.legend(
+        handles=handles, loc="outside lower center", ncol=len(handles), fontsize=8.5
+    )
     fig.suptitle(title, fontsize=10.5)
     save_fig(fig, save_path)
     return fig
@@ -519,7 +535,10 @@ def _p_bars(
     ax.barh(
         y[finite],
         -np.log10(p[finite]),
-        color=[_CRITERION_COLORS.get(c, "0.3") for c in rows["criterion"][finite]],
+        color=[
+            _CRITERION_COLORS.get(c, _NO_CRITERION_COLOR)
+            for c in rows["criterion"][finite]
+        ],
         height=0.6,
     )
     for yi, value in zip(y[finite], p[finite]):

@@ -1,6 +1,6 @@
 #!/bin/bash
 #PBS -N PSILO_PICK_COMPARISON_09
-#PBS -l walltime=4:00:00
+#PBS -l walltime=6:00:00
 #PBS -l select=1:ncpus=8:mem=100gb:scratch_local=100gb
 #PBS -m ae
 #PBS -j oe
@@ -9,7 +9,8 @@
 # run_pick_comparison.pbs
 #   Every way of picking a CorrCA mix, compared and tested on one footing:
 #   the 40 Hz value, the onset TF energy and the whole-recording TF energy, each
-#   picking on Placebo SNR or on Placebo - Psilocybin, binary or continuous.
+#   picking on Placebo SNR or on Placebo - Psilocybin, binary, single CC or
+#   continuous; and CC 1, picked with no selection, in every job.
 #   READ-ONLY. Stage 09 (scripts/run_pick_comparison.py)
 #
 # USAGE   (bash run_pick_comparison.pbs --help prints this block)
@@ -65,7 +66,8 @@
 #      40 Hz value and maps follow exactly from these.
 #   2. Each procedure picks a mix: per space (40 Hz value / onset map / whole map),
 #      criterion (Placebo SNR / Pl - Ps; an energy, mean moderated t^2, on a map)
-#      and kind (binary sign vectors / continuous weights in [-1, 1]^K).
+#      and kind (binary sign vectors / one component / continuous weights in
+#      [-1, 1]^K). CC 1 is read beside them with no selection.
 #   3. Every pick is tested one-sided at 40 Hz twice: Placebo > Psilocybin
 #      against condition swaps, and Placebo > 0 (SNR) against per-participant sign
 #      flips of Placebo. Each null redoes every procedure, the continuous searches

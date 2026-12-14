@@ -11,8 +11,13 @@ and which best separates Placebo from Psilocybin? Each pick is made by one proce
 * **criterion** — ``separation`` (Placebo − Psilocybin) or ``snr`` (Placebo alone): a
   signed mean on the 40 Hz value, the energy (mean moderated t² over the map) of the
   paired or the one-sample t on a map;
-* **kind** — ``binary`` (the enumerated sign vectors) or ``continuous`` (any direction
-  ``c ∈ [−1, 1]^K``, screened and refined).
+* **kind** — ``binary`` (the enumerated sign vectors), ``single`` (the best one
+  component, ``±e_k``) or ``continuous`` (any direction ``c ∈ [−1, 1]^K``, screened and
+  refined).
+
+Beside them, every job reads **CC 1** (``fixed__cc1``), picked with no selection: the
+reference every selection has to beat. Its nulls keep it fixed, reoriented under each
+relabelling by its pooled 40 Hz response, as CorrCA leaves its sign arbitrary.
 
 Every pick is tested twice at 40 Hz (each ``--halfwidths`` selection, each window),
 one-sided, an energy pick first oriented by its pooled 40 Hz response (``--nulls``):
@@ -142,9 +147,9 @@ def _spaces_token(args: argparse.Namespace) -> str:
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Stage 09: every way of picking a CorrCA mix (40 Hz value, onset "
-        "TF energy, whole-recording TF energy; Pl − Ps or Placebo SNR; binary or "
-        "continuous), each tested at 40 Hz with its selection redone under every "
-        "relabelling.",
+        "TF energy, whole-recording TF energy; Pl − Ps or Placebo SNR; binary, single "
+        "component or continuous; and CC 1 with no selection), each tested at 40 Hz "
+        "with its selection redone under every relabelling.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     stored = parser.add_argument_group("the stored decomposition to read")
@@ -181,7 +186,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--criteria", nargs="+", default=list(pc.CRITERIA), choices=list(pc.CRITERIA)
     )
     picks.add_argument(
-        "--kinds", nargs="+", default=list(pc.KINDS), choices=list(pc.KINDS)
+        "--kinds",
+        nargs="+",
+        default=list(pc.KINDS),
+        choices=list(pc.KINDS),
+        help="binary: the best sign vector; single: the best one component; "
+        "continuous: the best direction. CC 1 is read whatever this selects.",
     )
     picks.add_argument(
         "--signs",
@@ -340,7 +350,7 @@ def _procedures(args: argparse.Namespace, ctx: _StoreContext) -> list[pc.Procedu
         for cell in cells[space]
         for criterion in args.criteria
         for kind in args.kinds
-    ]
+    ] + [pc.Procedure.first_component()]
 
 
 # ---------------------------------------------------------------------------
@@ -516,7 +526,7 @@ def run_store(
                 for j, proc in enumerate(procedures)
                 if (proc.space == "40hz" and proc.cell == (selection, window))
                 or (proc.space == "onset" and proc.cell == (window,))
-                or proc.space == "whole"
+                or proc.space in ("whole", pc.FIXED)
             ]
             cell_rows = []
             for j in applicable:
@@ -803,7 +813,7 @@ def _draw(
 
         # Per space: its picks' t maps on the window's onset map, and the drawn mixes.
         onset_key = ("onset", window)
-        for space in args.spaces:
+        for space in [*args.spaces, pc.FIXED]:
             space_rows = rows[rows["space"] == space]
             if space_rows.empty:
                 continue
@@ -887,9 +897,14 @@ def _marks(
     for _, row in rows.iterrows():
         w = weights[row["procedure"]]
         match = np.flatnonzero(np.all(np.isclose(table_vectors, w[None, :]), axis=1))
-        label = (
-            f"{pc.SPACE_LABELS[row['space']]} {pc.CRITERION_LABELS[row['criterion']]}"
-        )
+        if row["space"] == pc.FIXED:
+            label = "CC 1"
+        else:
+            label = (
+                f"{pc.SPACE_LABELS[row['space']]} "
+                f"{pc.CRITERION_LABELS[row['criterion']]}"
+                + (" (single)" if row["kind"] == "single" else "")
+            )
         if match.size:
             stars[label] = int(match[0])
         elif x in row and y in row:
