@@ -50,6 +50,11 @@ consequential difference between them.
   hand-labelled music events (beats, kicks, sections, `data/events/psilo_music/events_<MusicType>.csv`) on
   that clock and writes `<Condition>_<MusicType>.music_events.csv` next to the
   concatenated arrays (`music_label_alignment.ipynb` shows how the offset is found).
+  The labels are mapped with an offset **and a clock rate**,
+  `t = (1 + rate·10⁻⁶)·t_label + offset`. The sound card that played the music and the
+  EEG amplifier run ~21.5 ppm apart, the same in both pieces, both conditions and every
+  session. One offset alone would leave a linear drift of 8–10 ms over the piece. With
+  the rate, the event-locked lag stays within ~1 ms of the TAG throughout.
   A TAG recorded upside down (PSI036 B PSYTRANCE) correlates negatively at the true
   lag, so each pair is scored by the correlation's magnitude and such a TAG is aligned
   on its mirrored waveform and reported (`tag_inversion_inspection.ipynb`).

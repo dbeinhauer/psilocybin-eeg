@@ -26,7 +26,8 @@ After the crop, the hand-labelled music events (beats, kicks, sections) are writ
 the shared clock as ``<Condition>_<MusicType>.music_events.csv`` next to the
 concatenated arrays (:func:`~src.preprocessing.music_labels.load_music_events` reads
 them), the music counterpart of ASSR's ``.stimulus_onsets.npy``. Both conditions get
-the same table.
+the same table. The events are mapped with an offset and a clock rate (the playback and
+EEG clocks differ by ~22 ppm), so they stay on the TAG to ~1 ms across the whole piece.
 """
 
 import argparse
@@ -40,6 +41,7 @@ from src.preprocessing.music_labels import (
     MUSIC_MARGIN_S,
     check_music_margins,
     consensus_offset,
+    consensus_rate,
     load_music_labels,
     music_events_path,
     music_margins,
@@ -110,10 +112,14 @@ if __name__ == "__main__":
     print(f"TAGs aligned with inverted polarity: {inverted or 'none'}")
     dataset_handler.crop_all_raw_to_alignment(time_aligner)
 
-    # One offset for the whole music type: check_music_margins has already refused a
-    # spread beyond 5 ms, so the median is the shared clock's.
+    # One offset and one clock rate for the whole music type: check_music_margins has
+    # already refused a spread beyond 5 ms, so the medians are the shared clock's.
     offset = consensus_offset(margins["offset_s"])
+    rate = consensus_rate(margins["rate_ppm"])
     for condition in REAL_CONDITIONS:
         path = music_events_path(condition, selected_music_type)
-        placed = save_music_events(events, offset, length, path)
-        print(f"{len(placed)} music events (offset {offset:+.3f} s) written to {path}")
+        placed = save_music_events(events, offset, length, path, rate_ppm=rate)
+        print(
+            f"{len(placed)} music events (offset {offset:+.3f} s, rate "
+            f"{rate:+.1f} ppm) written to {path}"
+        )

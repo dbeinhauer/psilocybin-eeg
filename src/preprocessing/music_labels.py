@@ -7,12 +7,19 @@ piece (:meth:`~src.definitions.constants.ProjectPaths.get_music_labels_path`):
 label text. The
 EEG never saw that clock. Each recording's TAG channel carries the music as it was
 played, and stage 00 cropped every recording of one ``<Condition>_<MusicType>`` label
-to a common window (:mod:`src.preprocessing.time_alignment`). One offset per label
-therefore maps the label clock onto the cropped clock::
+to a common window (:mod:`src.preprocessing.time_alignment`). One offset and one clock
+rate per label therefore map the label clock onto the cropped clock::
 
-    t_cropped = t_label + offset
+    t_cropped = (1 + rate_ppm * 1e-6) * t_label + offset
 
-It is estimated per recording from the recording's cropped TAG in three steps:
+The rate is there because the TAG is the music as the sound card played it, sampled by
+the EEG amplifier: two independent crystal clocks. Against the label (audio-file) clock
+the music in every recording runs ~22 ppm short, the same in both pieces, both
+conditions and every session. A single offset leaves that as a linear drift of ~8-10 ms
+over the piece (±4-5 ms around its middle). With the rate the event-locked lag stays
+within ~1 ms of the TAG from the first event to the last.
+
+Both are estimated per recording from the recording's cropped TAG in four steps:
 
 1. **coarse**: over ``±max_offset_s``, add two z-scored cross-correlations of the TAG
    with the labels, each decisive where the other is blind:
@@ -40,16 +47,22 @@ It is estimated per recording from the recording's cropped TAG in three steps:
    to a neighbouring beat. (The median, not the minimum: the psytrance labels hold
    a syncopated passage, 253-272 s, whose kicks fall half a beat off the main grid.
    A few close pairs cannot pull an average over ~1000 kicks.)
+4. **rate**: the same onset rise, maximised jointly over the clock rate
+   (``±max_rate_ppm``) and the offset (``±rate_search_s`` around the fine pick). The
+   rate stretches the labels about their middle, so the two barely trade off. Over a
+   ~400 s piece, 60 ppm moves the ends by 12 ms, far less than half a beat.
 
 Every recording of one label shares the cropped clock, so their offsets must agree to
-a few ms. That agreement is the check that both the TAG alignment and this one held.
+a few ms, and their rates to a few ppm. That agreement is the check that both the TAG
+alignment and this one held.
 In absolute terms the offset runs a few ms early (~7 ms on synthetic bursts): the
 zero-phase band-pass spreads each onset's envelope slightly ahead of it. The bias is the
 same in every recording, so it never misaligns them, and it is under two 250 Hz frames.
 
 The cropped clock is also the store's: the concatenated array and the wavelet store
 are the cropped recordings resampled to 250 Hz with time zero kept, so an event at
-``t_cropped`` sits at frame ``round(t_cropped * sfreq_store)``.
+``t_cropped`` sits at frame ``round(t_cropped * sfreq_store)``. The 1000 -> 250 Hz
+resampling is an exact factor with time zero kept, so it adds no drift of its own.
 """
 
 from __future__ import annotations
@@ -79,6 +92,7 @@ from src.definitions.fields import (
 )
 from src.definitions.mappings import RAW_CHANNEL_NAMES
 from src.io.loading import concatenated_dir, get_preprocessing_results_path
+from src.io.parsing import DatasetParser
 from src.preprocessing.time_alignment import TimeAligner
 
 _logger = logging.getLogger(__name__)
@@ -227,9 +241,12 @@ def music_span(
 
 @dataclass(frozen=True)
 class OffsetEstimate:
-    """One recording's label-clock -> cropped-clock offset, with its diagnostics.
+    """One recording's label-clock -> cropped-clock mapping, with its diagnostics.
 
-    :ivar offset_s: The final offset (``t_cropped = t_label + offset_s``).
+    :ivar offset_s: The final offset, at ``t_label = 0``
+        (``t_cropped = (1 + rate_ppm * 1e-6) * t_label + offset_s``,
+        :func:`label_to_cropped`).
+    :ivar rate_ppm: The final clock rate, in ppm.
     :ivar coarse_s: The coarse offset (peak of :attr:`coarse_score`).
     :ivar coarse_margin: Peak score minus the best score farther than
         ``fine_search_s`` from it, in z units. Near 0 means the neighbouring beat fits
@@ -243,15 +260,18 @@ class OffsetEstimate:
     :ivar edge_rise: Per candidate, the smaller of the mean onset rise at the entry
         events and at the exit events.
     :ivar edge_s: The edge step's pick (= :attr:`coarse_s` when it was skipped).
-    :ivar fine_offsets_s: Offsets the onset rise was evaluated at.
+    :ivar fine_offsets_s: Offsets the onset rise was evaluated at (rate 0).
     :ivar fine_rise: Event-locked envelope rise at 0 ms (post minus pre window), in
         units of the envelope's median.
+    :ivar rate_grid_ppm: Rates the rate step evaluated.
+    :ivar rate_rise: Per rate, the best onset rise over the step's offsets.
     :ivar locked_times_s: Times of the event-locked envelope average.
-    :ivar locked_mean: The event-locked envelope average at :attr:`offset_s`.
-    :ivar n_events: Alignment events inside the recording at :attr:`offset_s`.
+    :ivar locked_mean: The event-locked envelope average at the final mapping.
+    :ivar n_events: Alignment events inside the recording at the final mapping.
     """
 
     offset_s: float
+    rate_ppm: float
     coarse_s: float
     coarse_margin: float
     coarse_lags_s: np.ndarray
@@ -263,9 +283,20 @@ class OffsetEstimate:
     edge_s: float
     fine_offsets_s: np.ndarray
     fine_rise: np.ndarray
+    rate_grid_ppm: np.ndarray
+    rate_rise: np.ndarray
     locked_times_s: np.ndarray
     locked_mean: np.ndarray
     n_events: int
+
+
+def label_to_cropped(
+    label_times_s: np.ndarray | pd.Series | float,
+    offset_s: float,
+    rate_ppm: float = 0.0,
+) -> np.ndarray | pd.Series | float:
+    """Label-clock times on the cropped clock: ``(1 + rate_ppm * 1e-6) * t + offset``."""
+    return label_times_s * (1.0 + rate_ppm * 1e-6) + offset_s
 
 
 def tag_envelope(
@@ -373,9 +404,20 @@ def structure_xcorr(
     return _xcorr_offsets(loud, train, rate, max_offset_s)
 
 
-def _mean_rise(
+def mean_rise(
     cumsum: np.ndarray, times_s: np.ndarray, sfreq: float, width: int
 ) -> float:
+    """Mean onset rise of the envelope at *times_s*: post minus pre window mean.
+
+    The alignment criterion of the fine and rate steps, and the least content-biased
+    lag measure of the three tried (onset correlation, envelope peak, rise).
+
+    :param cumsum: ``np.concatenate([[0], np.cumsum(envelope)])``.
+    :param times_s: Event times on the envelope's clock.
+    :param sfreq: The envelope's sampling rate.
+    :param width: Pre/post window length in samples.
+    :return: The mean rise, NaN if no event has both windows inside the envelope.
+    """
     # Mean over events of env[i : i+w].mean() - env[i-w : i].mean(), via the cumsum.
     starts = np.round(times_s * sfreq).astype(int)
     starts = starts[(starts - width >= 0) & (starts + width < cumsum.size - 1)]
@@ -411,9 +453,12 @@ def estimate_offset(
     fine_search_s: float = 0.15,
     rise_s: float = 0.03,
     band: tuple[float, float] = (20.0, 450.0),
+    max_rate_ppm: float = 60.0,
+    rate_step_ppm: float = 0.5,
+    rate_search_s: float = 0.02,
     locked_window_s: tuple[float, float] = (-0.3, 0.5),
 ) -> OffsetEstimate:
-    """Label-clock -> cropped-clock offset of one recording, from its TAG.
+    """Label-clock -> cropped-clock offset and clock rate of one recording.
 
     :param tag: The cropped recording's TAG channel.
     :param sfreq: Its sampling rate.
@@ -427,6 +472,9 @@ def estimate_offset(
     :param fine_search_s: Fine search range around the coarse offset, ``±``.
     :param rise_s: Width of the pre/post windows of the onset rise.
     :param band: TAG band-pass before the envelope.
+    :param max_rate_ppm: Rate step search range, ``±`` ppm; 0 fits the offset alone.
+    :param rate_step_ppm: Rate step resolution.
+    :param rate_search_s: Offset range of the rate step around the fine pick, ``±``.
     :param locked_window_s: Span of the returned event-locked average.
     :return: The :class:`OffsetEstimate`.
     :raises ValueError: If *fine_search_s* reaches half the median interval between
@@ -465,8 +513,8 @@ def estimate_offset(
         edge_rise = np.array(
             [
                 min(
-                    _mean_rise(cumsum, entries + c, sfreq, width),
-                    _mean_rise(cumsum, exits + c, sfreq, width),
+                    mean_rise(cumsum, entries + c, sfreq, width),
+                    mean_rise(cumsum, exits + c, sfreq, width),
                 )
                 for c in candidates
             ]
@@ -474,16 +522,37 @@ def estimate_offset(
         edge = float(candidates[int(np.nanargmax(edge_rise))])
 
     fine = edge + np.arange(-fine_search_s, fine_search_s + 0.5 / sfreq, 1 / sfreq)
-    rise = np.array([_mean_rise(cumsum, event_times_s + o, sfreq, width) for o in fine])
-    offset = float(fine[int(np.nanargmax(rise))])
+    rise = np.array([mean_rise(cumsum, event_times_s + o, sfreq, width) for o in fine])
+    fine_offset = float(fine[int(np.nanargmax(rise))])
+
+    # Rate step: stretch about the events' middle, so the offset found at rate 0 stays
+    # the centre of the joint search.
+    centre_s = 0.5 * (event_times_s[0] + event_times_s[-1])
+    n_rates = int(round(max_rate_ppm / rate_step_ppm))
+    rates = rate_step_ppm * np.arange(-n_rates, n_rates + 1)
+    shifts = np.arange(-rate_search_s, rate_search_s + 0.5 / sfreq, 1 / sfreq)
+    joint = np.empty((rates.size, shifts.size))
+    for i, r in enumerate(rates):
+        stretched = event_times_s + fine_offset + r * 1e-6 * (event_times_s - centre_s)
+        joint[i] = [mean_rise(cumsum, stretched + d, sfreq, width) for d in shifts]
+    i_rate, i_shift = np.unravel_index(int(np.nanargmax(joint)), joint.shape)
+    rate = float(rates[i_rate])
+    offset = fine_offset + float(shifts[i_shift]) - rate * 1e-6 * centre_s
+    if n_rates and i_rate in (0, rates.size - 1):
+        _logger.warning(
+            f"Clock rate {rate:+.1f} ppm is at the edge of the search range "
+            f"(±{max_rate_ppm} ppm); widen max_rate_ppm."
+        )
 
     w = np.arange(round(locked_window_s[0] * sfreq), round(locked_window_s[1] * sfreq))
-    centres = np.round((event_times_s + offset) * sfreq).astype(int)
+    final_times_s = label_to_cropped(event_times_s, offset, rate)
+    centres = np.round(final_times_s * sfreq).astype(int)
     centres = centres[(centres + w[0] >= 0) & (centres + w[-1] < env.size)]
     locked = env[centres[:, None] + w[None, :]].mean(axis=0)
 
     return OffsetEstimate(
         offset_s=offset,
+        rate_ppm=rate,
         coarse_s=coarse,
         coarse_margin=margin,
         coarse_lags_s=lags,
@@ -495,6 +564,8 @@ def estimate_offset(
         edge_s=edge,
         fine_offsets_s=fine,
         fine_rise=rise,
+        rate_grid_ppm=rates,
+        rate_rise=np.nanmax(joint, axis=1),
         locked_times_s=w / sfreq,
         locked_mean=locked,
         n_events=int(centres.size),
@@ -519,16 +590,33 @@ def label_recordings(
     """The recordings in one label's concatenated array, in its subject order.
 
     Read from the concatenated array's metadata sidecar, so the list is exactly the
-    store's, not whatever the exclusion files say today.
+    store's, not whatever the exclusion files say today. Before the store is built
+    (a new time alignment, ``store_wavelets`` not yet run) there is no sidecar. The
+    list is then every recording of the label the time alignment cropped, in
+    participant order (:func:`cropped_recordings`). That can hold recordings the store
+    will exclude for other reasons (e.g. ``artifacts``), which is the right set for
+    checking the alignment.
 
     :return: Columns ``participant_id`` and ``filename``.
-    :raises FileNotFoundError: If the sidecar is missing.
+    :raises FileNotFoundError: If neither the sidecar nor a cropped recording of the
+        label exists.
     """
     path = concatenated_dir(experiment) / (
         f"{dataset_label(condition, music_type)}.metadata.csv"
     )
     if not path.exists():
-        raise FileNotFoundError(f"No concatenated-array sidecar at {path}.")
+        recordings = cropped_recordings(condition, music_type, experiment)
+        if recordings.empty:
+            raise FileNotFoundError(
+                f"No concatenated-array sidecar at {path} and no cropped recording of "
+                f"{dataset_label(condition, music_type)}."
+            )
+        _logger.warning(
+            f"No concatenated-array sidecar at {path} (store not built yet): using the "
+            f"{len(recordings)} cropped recordings of "
+            f"{dataset_label(condition, music_type)}."
+        )
+        return recordings
     sidecar = pd.read_csv(path, index_col=0, dtype=str)
     out = {}
     for field in (SingleDataMetadata.PARTICIPANT_ID, SingleDataMetadata.FILENAME):
@@ -540,6 +628,51 @@ def label_recordings(
         else:
             raise ValueError(f"{path} has no {field.value} column.")
     return pd.DataFrame(out)
+
+
+def cropped_recordings(
+    condition: ConditionVariants,
+    music_type: MusicTypeVariants,
+    experiment: ExperimentNames = ExperimentNames.PSILO_MUSIC,
+) -> pd.DataFrame:
+    """Every recording of one label in the time alignment's cropped directory.
+
+    The condition comes from the participant mapping, as in preprocessing
+    (:class:`~src.io.parsing.DatasetParser`).
+
+    :return: Columns ``participant_id`` and ``filename`` (the raw ``.edf`` name), in
+        participant order; empty if nothing of the label is cropped.
+    """
+    processed_dir, mapping_path = ProjectPaths.get_experiment_data_dir(experiment)
+    cropped_dir = get_preprocessing_results_path(
+        processed_dir, "", PreprocessedDataVariants.RAW_CROPPED
+    ).parent
+    parser = DatasetParser(experiment, mapping_path)
+    rows = []
+    for path in sorted(cropped_dir.glob("*.fif")):
+        metadata = parser.parse_filename(f"{path.stem}.edf")
+        if (
+            metadata is not None
+            and metadata[SingleDataMetadata.CONDITION] == condition
+            and metadata[SingleDataMetadata.MUSIC_TYPE] == music_type
+        ):
+            rows.append(
+                {
+                    SingleDataMetadata.PARTICIPANT_ID.value: metadata[
+                        SingleDataMetadata.PARTICIPANT_ID
+                    ],
+                    SingleDataMetadata.FILENAME.value: metadata[
+                        SingleDataMetadata.FILENAME
+                    ],
+                }
+            )
+    columns = [
+        SingleDataMetadata.PARTICIPANT_ID.value,
+        SingleDataMetadata.FILENAME.value,
+    ]
+    return pd.DataFrame(rows, columns=columns).sort_values(
+        columns[0], ignore_index=True
+    )
 
 
 def load_cropped_tag(
@@ -572,8 +705,9 @@ def estimate_label_offsets(
     :param n_recordings: Only the first *n* recordings (a quick look).
     :param experiment: The experiment.
     :param estimate_kwargs: Passed to :func:`estimate_offset`.
-    :return: A per-recording table (participant, filename, offset_s, coarse_s,
-        coarse_margin, edge_s, edge_margin, peak_rise, n_events) and the estimates in
+    :return: A per-recording table (participant, filename, offset_s, rate_ppm,
+        coarse_s, coarse_margin, edge_s, edge_margin, peak_rise, n_events) and the
+        estimates in
         the same order. ``edge_margin`` is the best edge rise minus the runner-up
         (NaN when the edge step was skipped).
     """
@@ -591,17 +725,19 @@ def estimate_label_offsets(
                 SingleDataMetadata.PARTICIPANT_ID.value: participant,
                 SingleDataMetadata.FILENAME.value: filename,
                 "offset_s": est.offset_s,
+                "rate_ppm": est.rate_ppm,
                 "coarse_s": est.coarse_s,
                 "coarse_margin": est.coarse_margin,
                 "edge_s": est.edge_s,
                 "edge_margin": _edge_margin(est.edge_rise),
-                "peak_rise": float(np.nanmax(est.fine_rise)),
+                "peak_rise": float(np.nanmax(est.rate_rise)),
                 "n_events": est.n_events,
             }
         )
         _logger.info(
             f"[{dataset_label(condition, music_type)}] {filename}: offset "
-            f"{est.offset_s:+.3f} s (coarse {est.coarse_s:+.2f} s, margin "
+            f"{est.offset_s:+.3f} s, rate {est.rate_ppm:+.1f} ppm (coarse "
+            f"{est.coarse_s:+.2f} s, margin "
             f"{est.coarse_margin:.1f} z)"
         )
     return pd.DataFrame(rows), estimates
@@ -632,8 +768,30 @@ def consensus_offset(offsets_s: Sequence[float], tolerance_s: float = 0.005) -> 
     return median
 
 
+def consensus_rate(rates_ppm: Sequence[float], tolerance_ppm: float = 5.0) -> float:
+    """The label's clock rate: the median over its recordings.
+
+    The rate is the playback and EEG hardware's, the same in every session, so a
+    spread beyond *tolerance_ppm* (~1 ms over a 400 s piece) means one estimate
+    failed. Logged, not raised, as in :func:`consensus_offset`.
+    """
+    rates = np.asarray(rates_ppm, dtype=float)
+    median = float(np.median(rates))
+    worst = float(np.max(np.abs(rates - median)))
+    if worst > tolerance_ppm:
+        _logger.warning(
+            f"Recording clock rates spread {worst:.1f} ppm around the median "
+            f"{median:+.1f} ppm (tolerance {tolerance_ppm:.0f} ppm)."
+        )
+    return median
+
+
 def place_events(
-    events: pd.DataFrame, offset_s: float, sfreq: float, n_frames: int
+    events: pd.DataFrame,
+    offset_s: float,
+    sfreq: float,
+    n_frames: int,
+    rate_ppm: float = 0.0,
 ) -> pd.DataFrame:
     """The events on a label's time base (cropped clock = store clock).
 
@@ -641,11 +799,14 @@ def place_events(
     :param offset_s: The label's offset (:func:`consensus_offset`).
     :param sfreq: The store's sampling rate.
     :param n_frames: The store's length in frames.
+    :param rate_ppm: The label's clock rate (:func:`consensus_rate`).
     :return: *events* restricted to the recording, with ``time_s`` (s on the cropped
         clock) and ``frame`` (store frame index) added.
     """
     placed = events.copy()
-    placed[TIME_COLUMN] = placed[LABEL_TIME_COLUMN] + offset_s
+    placed[TIME_COLUMN] = label_to_cropped(
+        placed[LABEL_TIME_COLUMN], offset_s, rate_ppm
+    )
     placed[FRAME_COLUMN] = np.round(placed[TIME_COLUMN] * sfreq).astype(int)
     inside = (placed[FRAME_COLUMN] >= 0) & (placed[FRAME_COLUMN] < n_frames)
     return placed.loc[inside].reset_index(drop=True)
@@ -663,12 +824,14 @@ class MusicLocation:
     :ivar start_s: Music start.
     :ivar end_s: Music end.
     :ivar offset_s: The label-clock -> recording-clock offset it came from.
+    :ivar rate_ppm: The clock rate it came from (:func:`label_to_cropped`).
     :ivar duration_s: The recording's length.
     """
 
     start_s: float
     end_s: float
     offset_s: float
+    rate_ppm: float
     duration_s: float
 
     @property
@@ -719,9 +882,10 @@ def locate_music(
         )
     start, end = music_span(events, music_type)
     return MusicLocation(
-        start_s=start + estimate.offset_s,
-        end_s=end + estimate.offset_s,
+        start_s=label_to_cropped(start, estimate.offset_s, estimate.rate_ppm),
+        end_s=label_to_cropped(end, estimate.offset_s, estimate.rate_ppm),
         offset_s=estimate.offset_s,
+        rate_ppm=estimate.rate_ppm,
         duration_s=np.asarray(tag).size / sfreq,
     )
 
@@ -742,29 +906,51 @@ def music_margins(
     :return: One row per recording: ``filename``, ``own_pre_s`` / ``own_post_s`` (the
         recording's own time before / after the music), ``music_start_s`` /
         ``music_end_s`` (the music on the cropped clock), ``crop_pre_s`` /
-        ``crop_post_s`` (the crop's time before / after the music) and ``offset_s``
-        (label clock -> cropped clock, ``t_cropped = t_label + offset_s``).
+        ``crop_post_s`` (the crop's time before / after the music), ``offset_s`` and
+        ``rate_ppm`` (label clock -> cropped clock, :func:`label_to_cropped`, at the
+        shared rate) and ``own_rate_ppm`` (the recording's own rate estimate).
+
+    Every row uses the **shared** rate (:func:`consensus_rate`), the one the events
+    file is written with, so :func:`check_music_margins` checks that mapping. Each
+    recording keeps its own fit at the middle of the alignment events, where the fit
+    is best determined, and is extended from there at the shared rate. Extended at
+    its own rate instead, a few ppm of estimation scatter would grow to 1-2 ms at the
+    music's ends.
     """
     events = load_music_labels(music_type) if events is None else events
     sfreq = aligner.sfreq
     crop_length_s = (aligner.end - aligner.start) / sfreq
-    rows = []
-    for tag, shift in zip(aligner.all_tags, aligner.shifts):
-        location = locate_music(
-            tag.tag_signal, sfreq, music_type, events, **locate_kwargs
+    located = [
+        (
+            tag.filename,
+            aligner.get_crop_indices_for_signal(shift)[0] / sfreq,
+            locate_music(tag.tag_signal, sfreq, music_type, events, **locate_kwargs),
         )
-        crop_start_s = aligner.get_crop_indices_for_signal(shift)[0] / sfreq
-        start, end = location.start_s - crop_start_s, location.end_s - crop_start_s
+        for tag, shift in zip(aligner.all_tags, aligner.shifts)
+    ]
+    rate = consensus_rate([location.rate_ppm for _, _, location in located])
+    times = alignment_times(events, music_type)
+    middle = 0.5 * (times[0] + times[-1])
+    label_start, label_end = music_span(events, music_type)
+    rows = []
+    for filename, crop_start_s, location in located:
+        own_middle = label_to_cropped(middle, location.offset_s, location.rate_ppm)
+        offset = own_middle - label_to_cropped(middle, 0.0, rate)
+        own_start = label_to_cropped(label_start, offset, rate)
+        own_end = label_to_cropped(label_end, offset, rate)
+        start, end = own_start - crop_start_s, own_end - crop_start_s
         rows.append(
             {
-                SingleDataMetadata.FILENAME.value: tag.filename,
-                "own_pre_s": location.pre_s,
-                "own_post_s": location.post_s,
+                SingleDataMetadata.FILENAME.value: filename,
+                "own_pre_s": own_start,
+                "own_post_s": location.duration_s - own_end,
                 "music_start_s": start,
                 "music_end_s": end,
                 "crop_pre_s": start,
                 "crop_post_s": crop_length_s - end,
-                "offset_s": location.offset_s - crop_start_s,
+                "offset_s": offset - crop_start_s,
+                "rate_ppm": rate,
+                "own_rate_ppm": location.rate_ppm,
             }
         )
     return pd.DataFrame(rows)
@@ -835,7 +1021,11 @@ def music_events_path(
 
 
 def save_music_events(
-    events: pd.DataFrame, offset_s: float, duration_s: float, path: Path
+    events: pd.DataFrame,
+    offset_s: float,
+    duration_s: float,
+    path: Path,
+    rate_ppm: float = 0.0,
 ) -> pd.DataFrame:
     """Write the events that fall inside the cropped track, on its clock.
 
@@ -846,10 +1036,13 @@ def save_music_events(
     :param offset_s: Label clock -> cropped clock (:func:`consensus_offset`).
     :param duration_s: Length of the cropped track.
     :param path: Destination (:func:`music_events_path`).
+    :param rate_ppm: Label clock rate (:func:`consensus_rate`).
     :return: The table written: *events* with ``time_s`` (s on the cropped clock).
     """
     placed = events.copy()
-    placed[TIME_COLUMN] = placed[LABEL_TIME_COLUMN] + offset_s
+    placed[TIME_COLUMN] = label_to_cropped(
+        placed[LABEL_TIME_COLUMN], offset_s, rate_ppm
+    )
     inside = (placed[TIME_COLUMN] >= 0) & (placed[TIME_COLUMN] < duration_s)
     placed = placed.loc[inside].reset_index(drop=True)
     path = Path(path)

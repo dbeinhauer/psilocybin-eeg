@@ -26,21 +26,24 @@ def _events(times: np.ndarray) -> pd.DataFrame:
     )
 
 
-def _irregular_beats(seed: int = 0) -> np.ndarray:
-    """~60 s of expressively timed beats with three 3 s pauses."""
+def _irregular_beats(seed: int = 0, n_beats: int = 70) -> np.ndarray:
+    """Expressively timed beats (~0.8 s apart) with three 3 s pauses."""
     rng = np.random.default_rng(seed)
-    gaps = rng.uniform(0.6, 1.0, size=70)
+    gaps = rng.uniform(0.6, 1.0, size=n_beats)
     gaps[[15, 35, 55]] = 3.0
     return 2.0 + np.cumsum(gaps)
 
 
-def _tag(beats_s: np.ndarray, offset_s: float, duration_s: float) -> np.ndarray:
+def _tag(
+    beats_s: np.ndarray, offset_s: float, duration_s: float, rate_ppm: float = 0.0
+) -> np.ndarray:
     """A TAG trace: an 80 Hz, 40 ms decaying burst per beat, over weak noise."""
     rng = np.random.default_rng(1)
     tag = rng.normal(0, 0.02, int(duration_s * SFREQ))
     t = np.arange(int(0.04 * SFREQ)) / SFREQ
     burst = np.exp(-t / 0.01) * np.sin(2 * np.pi * 80 * t)
-    for onset in np.round((beats_s + offset_s) * SFREQ).astype(int):
+    onsets = ml.label_to_cropped(beats_s, offset_s, rate_ppm)
+    for onset in np.round(onsets * SFREQ).astype(int):
         if 0 <= onset < tag.size - burst.size:
             tag[onset : onset + burst.size] += burst
     return tag
@@ -79,6 +82,14 @@ class TestOffsetEstimate:
         tag = _tag(beats, offset_s=3.217, duration_s=beats[-1] + 10)
         estimate = ml.estimate_offset(tag, SFREQ, beats, max_offset_s=10.0)
         assert estimate.offset_s == pytest.approx(3.217, abs=0.01)
+
+    def test_recovers_a_clock_rate(self):
+        # ~400 s: -25 ppm shortens the piece by 10 ms, which one offset cannot fit.
+        beats = _irregular_beats(n_beats=500)
+        tag = _tag(beats, offset_s=1.3, duration_s=beats[-1] + 5, rate_ppm=-25.0)
+        estimate = ml.estimate_offset(tag, SFREQ, beats, max_offset_s=5.0)
+        assert estimate.rate_ppm == pytest.approx(-25.0, abs=3.0)
+        assert estimate.offset_s == pytest.approx(1.3, abs=0.01)
 
     def test_locate_music_places_the_span(self):
         beats = _irregular_beats()
@@ -151,6 +162,16 @@ class TestMusicEventsFile:
         )
         np.testing.assert_allclose(loaded[ml.TIME_COLUMN], [9.0])
         assert loaded[ml.FRAME_COLUMN].tolist() == [2250]
+
+    def test_rate_stretches_the_label_clock(self, tmp_path):
+        written = ml.save_music_events(
+            _events(np.array([100.0, 400.0])),
+            offset_s=0.5,
+            duration_s=500.0,
+            path=tmp_path / "events.csv",
+            rate_ppm=-20.0,
+        )
+        np.testing.assert_allclose(written[ml.TIME_COLUMN], [100.498, 400.492])
 
     def test_cut_axis_drops_events_past_it(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ml, "concatenated_dir", lambda experiment: tmp_path)
