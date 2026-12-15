@@ -3,7 +3,7 @@ This module contains the top-level orchestration for the EEG preprocessing
 pipeline (current DatasetHandler preprocessing).
 """
 
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -50,11 +50,13 @@ from src.preprocessing.ica import (
     apply_ica_component_filtering,
 )
 from src.preprocessing.time_alignment import TimeAligner, TAGObject
+from src.preprocessing.music_labels import MUSIC_MARGIN_S, locate_music
 from src.preprocessing.stimulus_alignment import (
     StimulusAligner,
     StimulusMarker,
     align_raws,
     coarse_crop_to_stimulus_span,
+    crop_around_span,
     DEFAULT_STIMULUS_LABEL,
     resolve_stimulus_marker,
 )
@@ -78,6 +80,8 @@ class DatasetPreprocessor(LoggerMixin):
         stimulus_marker: StimulusMarker | None = None,
         coarse_crop_trim_sec: float = 10.0,
         coarse_crop_min_keep_sec: float = 0.5,
+        music_type_of: Mapping[str, MusicTypeVariants] | None = None,
+        music_margin_sec: float = MUSIC_MARGIN_S,
     ):
         """
         Initialize the preprocessor with electrode coordinate and exclusion information.
@@ -91,9 +95,14 @@ class DatasetPreprocessor(LoggerMixin):
             stimulus onsets (see
             :class:`~src.preprocessing.stimulus_alignment.StimulusMarker`).
         :param coarse_crop_trim_sec: Maximum amount trimmed from each end of the
-            recording during the stimulus-aware coarse crop.
+            recording during the stimulus-aware or music-aware coarse crop.
         :param coarse_crop_min_keep_sec: Minimum data kept before the first and after
             the last onset during the stimulus-aware coarse crop.
+        :param music_type_of: Filename -> music type of the music recordings. A
+            recording listed here is cropped around its music, located from its TAG
+            channel (:func:`~src.preprocessing.music_labels.locate_music`).
+        :param music_margin_sec: Minimum non-music time kept before and after the music
+            during the music-aware coarse crop.
         """
         self.montage = load_coordinates_file(coordinates_file_path)
         # List of all electrodes that we want to exclude. Read through the shared
@@ -105,6 +114,8 @@ class DatasetPreprocessor(LoggerMixin):
         self.stimulus_marker = stimulus_marker
         self.coarse_crop_trim_sec = coarse_crop_trim_sec
         self.coarse_crop_min_keep_sec = coarse_crop_min_keep_sec
+        self.music_type_of = dict(music_type_of or {})
+        self.music_margin_sec = music_margin_sec
 
     def _data_preparation(
         self, data: mne.io.Raw, filename: str | None = None
@@ -141,7 +152,9 @@ class DatasetPreprocessor(LoggerMixin):
 
         For experiments with stimulus annotations (``self.stimulus_marker`` set) the
         recording is cropped to the stimulus span plus a margin, so no stimulus is
-        lost to a blind fixed crop. Otherwise the fixed start/end crop is used.
+        lost to a blind fixed crop. A music recording (in ``self.music_type_of``) is
+        trimmed the same way around its music, keeping ``music_margin_sec`` of
+        non-music time on each side. Otherwise the fixed start/end crop is used.
 
         :param data: Data to trim.
         :param filename: Name of the file *data* came from. The marker→onset offset
@@ -158,7 +171,34 @@ class DatasetPreprocessor(LoggerMixin):
                 onset_offset_s=self.stimulus_marker.onset_offset_for(filename),
                 logger=self.logger,
             )
+        music_type = self.music_type_of.get(filename)
+        if music_type is not None:
+            return self._crop_around_music(data, music_type, filename)
         return crop_start_and_end_of_dataseries(data, logger=self.logger)
+
+    def _crop_around_music(
+        self, data: mne.io.Raw, music_type: MusicTypeVariants, filename: str
+    ) -> mne.io.Raw:
+        sfreq = data.info["sfreq"]
+        tag = data.get_data(picks=[RAW_CHANNEL_NAMES[ChannelTypes.TAG]])[0]
+        location = locate_music(tag, sfreq, music_type)
+        if min(location.pre_s, location.post_s) < self.music_margin_sec:
+            # Kept whole on that side; the time alignment refuses it until it is
+            # excluded as INCOMPLETE_MUSIC.
+            self.logger.warning(
+                f"{filename}: only {location.pre_s:.2f} s before / "
+                f"{location.post_s:.2f} s after the music, less than the "
+                f"{self.music_margin_sec} s margin."
+            )
+        return crop_around_span(
+            data,
+            int(round(location.start_s * sfreq)),
+            int(round(location.end_s * sfreq)),
+            trim_sec=self.coarse_crop_trim_sec,
+            min_keep_sec=self.music_margin_sec,
+            what=f"the {music_type.value} music",
+            logger=self.logger,
+        )
 
     def _filter_data(self, eeg_data: mne.io.Raw) -> mne.io.Raw:
         """
@@ -224,13 +264,21 @@ class DatasetHandler(LoggerMixin):
     """
 
     def __init__(
-        self, experiment_name: ExperimentNames, coordinate_system: CoordinateSystems
+        self,
+        experiment_name: ExperimentNames,
+        coordinate_system: CoordinateSystems,
+        edge_trim_sec: float = 10.0,
+        music_margin_sec: float = MUSIC_MARGIN_S,
     ):
         """
         Initialize the DatasetHandler with experiment configuration.
 
         :param experiment_name: Which experiment dataset to use (e.g. ExperimentNames.PSILO_MUSIC).
         :param coordinate_system: Electrode coordinate system for montage loading.
+        :param edge_trim_sec: Maximum time the preprocessing trims from each end of a
+            recording; less where the stimulus (ASSR onsets, the music) needs it.
+        :param music_margin_sec: Minimum non-music time a music recording keeps
+            before and after its music through that trim.
         """
         self.experiment_name = experiment_name
         (
@@ -247,10 +295,24 @@ class DatasetHandler(LoggerMixin):
         self.dataset_metadata = self.dataset_parser.parse_dataset_filenames(
             self.raw_data_dir
         )
+        # Music recordings are trimmed around their music, located from the TAG.
+        music_type_of = (
+            dict(
+                zip(
+                    self.dataset_metadata[SingleDataMetadata.FILENAME],
+                    self.dataset_metadata[SingleDataMetadata.MUSIC_TYPE],
+                )
+            )
+            if experiment_name == ExperimentNames.PSILO_MUSIC
+            else None
+        )
         self.dataset_preprocessor = DatasetPreprocessor(
             self.coordinates_path,
             self.excluded_electrodes_path,
             stimulus_marker=resolve_stimulus_marker(experiment_name),
+            coarse_crop_trim_sec=edge_trim_sec,
+            music_type_of=music_type_of,
+            music_margin_sec=music_margin_sec,
         )
         self.dataset_excluded_ics_metadata = self._init_excluded_ics_metadata()
         self.excluded_participants_metadata = pd.read_csv(
@@ -703,9 +765,9 @@ class DatasetHandler(LoggerMixin):
         time axis, which keeps results comparable across analyses.
 
         :param music_type: Music type to include.
-        :param exclusion_categories: Which categories of participants to exclude. Keep
-            this minimal: a recording dropped here can never be selected later, since
-            it will not have been aligned. For music, excluding
+        :param exclusion_categories: Which categories of recordings to exclude, applied
+            per condition. Keep this minimal: a recording dropped here can never be
+            selected later, since it will not have been aligned. For music, excluding
             :attr:`~src.definitions.fields.ExclusionCategories.BAD_MUSIC` matters —
             a wrong TAG channel would corrupt the cross-correlation for everyone.
         :param conditions: Conditions whose recordings form the alignment group.
@@ -715,12 +777,21 @@ class DatasetHandler(LoggerMixin):
         :return: Returns list of aligned TAG signals and the TimeAligner object
         containing all alignment info (useful for future signal alignment of the EEG data).
         """
-        filtered_df = DatasetFilter.filter_dataset_by_all_categories(
-            self.dataset_metadata,
-            self.excluded_participants_metadata,
-            [music_type],
-            list(conditions),
-            exclusion_categories,
+        # One condition at a time: the filter excludes by participant ID, so asking for
+        # both conditions at once would drop a participant's good recording along with
+        # their excluded one (e.g. a bad TAG under Psilocybin only), and a recording
+        # left out here can never be selected later.
+        filtered_df = pd.concat(
+            [
+                DatasetFilter.filter_dataset_by_all_categories(
+                    self.dataset_metadata,
+                    self.excluded_participants_metadata,
+                    [music_type],
+                    [condition],
+                    exclusion_categories,
+                )
+                for condition in conditions
+            ]
         )
         self.logger.info(
             f"Fitting the TAG alignment over {len(filtered_df)} recording(s) "

@@ -26,6 +26,7 @@ from src.analysis.corrca import (
     covariance_terms,
     corrca_covariances,
     decompose_channel_corrca,
+    draw_circular_shifts,
     fit_corrca,
     fit_corrca_from_covariances,
     forward_patterns,
@@ -40,7 +41,11 @@ from src.analysis.corrca import (
     paired_condition_test,
     participant_groups,
     projected_isc,
+    phase_coherence,
     robust_influence_z,
+    shift_null_fits,
+    shift_null_signs,
+    shift_null_table,
     subset_refit_filters,
 )
 from src.analysis.wavelet_ica import zscore_by_time
@@ -729,3 +734,108 @@ def test_low_topography_flags_only_a_real_drop():
     assert flags[4] and not flags[9]
     assert flags.sum() == 1
     assert not low_topography_flags(np.array([np.nan, 0.5, 0.9])).any()
+
+
+# ---------------------------------------------------------------------------
+# Time-shift null
+# ---------------------------------------------------------------------------
+
+
+def _rolled_power(n_times: int = 300) -> np.ndarray:
+    """``(S, C, F, T)`` positive 'power' with one source shared by every subject."""
+    rng = np.random.default_rng(5)
+    shared = rng.standard_normal((3, n_times))
+    topo = rng.standard_normal((N_CHANNELS, 1, 1))
+    noise = rng.standard_normal((N_SUBJECTS, N_CHANNELS, 3, n_times))
+    return np.exp(0.3 * (topo * shared[None, None] + noise))
+
+
+@pytest.mark.parametrize("gamma", [0.0, 0.2])
+def test_shift_null_is_the_direct_fit_on_rolled_recordings(gamma):
+    power = _rolled_power()
+    fit = decompose_channel_corrca(power, label="t", n_pca=5, gamma=gamma)
+    shifts = np.array([[0, 17, 120, 299, 45, 3, 250, 88], [5, 5, 5, 5, 5, 5, 5, 5]])
+    null = shift_null_fits(fit.sources, shifts)
+
+    z = zscore_by_time(power)
+    for i, row in enumerate(shifts):
+        rolled = np.stack([np.roll(z[s], int(d), axis=-1) for s, d in enumerate(row)])
+        direct = fit_corrca(
+            rolled.reshape(N_SUBJECTS, N_CHANNELS, -1), n_pca=5, gamma=gamma
+        )
+        np.testing.assert_allclose(null.isc[i], direct.isc, atol=1e-8)
+        filters = fit.model.filters @ null.rotations[i]
+        # Each column is the direct filter up to its free sign.
+        signs = np.sign((filters * direct.filters).sum(axis=0))
+        np.testing.assert_allclose(filters * signs, direct.filters, atol=1e-8)
+    # A common shift realigns every recording: the fit itself.
+    np.testing.assert_allclose(null.isc[1], fit.model.isc, atol=1e-8)
+
+
+def test_shift_null_rows_fit_only_those_recordings():
+    power = _rolled_power()
+    rows = [0, 2, 3, 6]
+    fit = decompose_channel_corrca(power, label="t", n_pca=4, fit_rows=rows)
+    null = shift_null_fits(fit.sources, np.zeros((1, len(rows)), dtype=int), rows=rows)
+    np.testing.assert_allclose(null.isc[0], fit.model.isc, atol=1e-8)
+    with pytest.raises(ValueError):
+        shift_null_fits(fit.sources, np.zeros((1, 3), dtype=int), rows=rows)
+
+
+def test_shift_null_signs_follow_the_fit_s_anchor():
+    power = _rolled_power()
+    fit = decompose_channel_corrca(power, label="t", n_pca=4)
+    mask = np.zeros(N_CHANNELS, dtype=bool)
+    mask[:4] = True
+    oriented, _flip, _ = anchor_component_signs(fit, mask)
+    null = shift_null_fits(oriented.sources, np.zeros((1, N_SUBJECTS), dtype=int))
+    signed = null.oriented(shift_null_signs(null, oriented.model.patterns, mask))
+    # Unshifted, the null is the fit: signed, its rotation is the identity.
+    np.testing.assert_allclose(signed.rotations[0], np.eye(4), atol=1e-6)
+    unanchored = shift_null_signs(null, oriented.model.patterns)
+    assert unanchored.shape == (1, 4)
+
+
+def test_phase_coherence_reads_one_for_a_common_phase():
+    assert phase_coherence(np.array([[10, 20, 30]]), 10.0)[0] == pytest.approx(1.0)
+    spread = phase_coherence(np.array([[0, 25, 50, 75]]), 100.0)[0]
+    assert spread == pytest.approx(0.0, abs=1e-12)
+
+
+def test_shift_null_table_p_values_and_best_row():
+    observed = {"isc": np.array([0.5, 0.1])}
+    null = {"isc": np.array([[0.2, 0.1], [0.6, 0.05], [0.3, 0.2], [0.1, 0.0]])}
+    table = shift_null_table(observed, null).set_index("component")
+    assert table.loc["CC 1", "p"] == pytest.approx((1 + 1) / 5)
+    assert table.loc["CC 2", "p"] == pytest.approx((1 + 2) / 5)
+    # best: max(0.5, 0.1) against each surrogate's max (0.2, 0.6, 0.3, 0.1).
+    assert table.loc["best", "p"] == pytest.approx((1 + 1) / 5)
+
+
+def test_shift_null_segments_roll_each_track_on_its_own():
+    power = _rolled_power(n_times=300)
+    fit = decompose_channel_corrca(power, label="t", n_pca=5)
+    segments = [(0, 120), (120, 300)]
+    rng = np.random.default_rng(3)
+    shifts = draw_circular_shifts(3, N_SUBJECTS, [120, 180], 10, rng)
+    assert shifts.shape == (3, N_SUBJECTS, 2)
+    null = shift_null_fits(fit.sources, shifts, segments=segments)
+
+    z = zscore_by_time(power)
+    for i in range(len(shifts)):
+        rolled = np.stack(
+            [
+                np.concatenate(
+                    [
+                        np.roll(z[s][..., a:b], int(shifts[i, s, g]), axis=-1)
+                        for g, (a, b) in enumerate(segments)
+                    ],
+                    axis=-1,
+                )
+                for s in range(N_SUBJECTS)
+            ]
+        )
+        direct = fit_corrca(rolled.reshape(N_SUBJECTS, N_CHANNELS, -1), n_pca=5)
+        np.testing.assert_allclose(null.isc[i], direct.isc, atol=1e-8)
+    with pytest.raises(ValueError):
+        shift_null_fits(fit.sources, shifts[..., 0], segments=segments)

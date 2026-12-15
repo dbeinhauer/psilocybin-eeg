@@ -49,6 +49,17 @@ that condition alone, read on its recordings. The figures go under
 ``JoinedPlaceboFitted_<MusicType>/`` or ``JoinedPsilocybinFitted_<MusicType>/``; the
 store sits beside the pooled fit's under ``JoinedSeparate/``, as its own variant.
 
+**Every valid recording of the fitted condition** (``--fit_cohort all``, Placebo
+only: variant ``corrca_channel_placebo_fit_all``). The join drops a participant
+without a recording of the other condition; here the fitted condition keeps them, so
+the filters are fitted on every valid Placebo recording. The store holds those extra
+Placebo rows beside the paired ones, for the SNR grid's Placebo-only pass. Everything
+that compares the conditions (the synchrony tables and tests, the condition grids, the
+participant figures, the masked readings) reads the **paired** participants only, as
+the ``placebo_fit`` run does: a leave-one-out ISC against 14 others in one condition
+and 11 in the other would not be comparable. The influence check and the
+leave-subset-out refits refit on every fitted recording.
+
 Figures (panels labelled ``CC <k>``):
 
   - ``condition_mean_tf_maps`` /
@@ -78,6 +89,14 @@ Figures (panels labelled ``CC <k>``):
   - ``non_roi_masked_*`` — the same with the ASSR electrodes zeroed instead: what the
     rest of the head carries. The two add up to the full maps. Only with
     ``--roi_masked``.
+  - ``shift_null/corrca_shift_null`` (+ ``_coherence``, ``.csv``, ``.npz``) — only
+    with ``--shift_null N``: CorrCA refitted on N sets of circularly shifted
+    recordings, which destroys the alignment across recordings and nothing else.
+    The fit's ISC, Placebo 40 Hz response and Placebo − Psilocybin difference per
+    component (and as the best component) against the shifted fits', which are read
+    on the unshifted recordings like the fit's. ``_coherence`` plots each shifted
+    fit's ISC against how well its shifts happen to realign the near-periodic
+    stimulus.
   - ``swapped_filter_*`` TF maps (the raw <-> log twin's filters on this fit's input)
     are drawn into this directory by ``run_corrca_snr_grid.py``, after every fit is
     stored, not here.
@@ -143,13 +162,17 @@ import numpy as np  # noqa: E402
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from scripts.analysis_common import (  # noqa: E402
+    CORRCA_ALIGNMENT_NOTE_NONE,
+    CORRCA_ALL_VALID_FIT_RUNS,
     CORRCA_MASKED_READINGS,
     CORRCA_FIT_CONDITION_LABELS,
     CORRCA_SEPARATE_FIT_RUNS,
     CorrcaFit,
     drawn_components,
     add_corrca_condition_args,
+    add_corrca_shift_null_args,
     anchor_corrca_signs,
+    corrca_anchor_mask,
     corrca_plots_dir,
     corrca_refit_path,
     corrca_store_extras,
@@ -162,6 +185,7 @@ from scripts.analysis_common import (  # noqa: E402
     write_condition_isc,
     write_corrca_condition_report,
     write_corrca_influence,
+    write_corrca_shift_null,
 )
 from scripts.notebook_helpers import load_joined_condition_wavelets  # noqa: E402
 
@@ -228,6 +252,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "Default: fit on every recording."
         ),
     )
+    parser.add_argument(
+        "--fit_cohort",
+        choices=["paired", "all"],
+        default="paired",
+        help=(
+            "With --fit_condition: 'paired' fits on the participants with both "
+            "conditions; 'all' on every valid recording of the fitted condition "
+            "(Placebo only, variant 'corrca_channel_placebo_fit_all'). The condition "
+            "comparison reads the pairs either way."
+        ),
+    )
+    add_corrca_shift_null_args(parser)
     return parser
 
 
@@ -252,7 +288,12 @@ def run_corrca_condition_comparison(
     fit_condition = (
         None if args.fit_condition is None else ConditionVariants(args.fit_condition)
     )
-    run_variant = CORRCA_SEPARATE_FIT_RUNS[fit_condition]
+    all_valid = args.fit_cohort == "all"
+    run_variant = (
+        CORRCA_ALL_VALID_FIT_RUNS[fit_condition]
+        if all_valid
+        else CORRCA_SEPARATE_FIT_RUNS[fit_condition]
+    )
     run_label = f"{ConditionVariants.JOINED_SEPARATE.value}_{music_type.value}"
     if fit_condition is not None:
         run_label = f"{CORRCA_FIT_CONDITION_LABELS[fit_condition]}_{music_type.value}"
@@ -272,6 +313,7 @@ def run_corrca_condition_comparison(
         n_times=args.n_times,
         reuse_wavelets=args.reuse_wavelets,
         n_jobs=args.n_jobs,
+        unpaired=[fit_condition] if all_valid else (),
     )
     if args.n_pairs is not None:
         keep = sorted(set(pooled.participants))[: args.n_pairs]
@@ -293,6 +335,19 @@ def run_corrca_condition_comparison(
         if fit_condition is None
         else [i for i, c in enumerate(subject_conditions) if c == fit_condition.value]
     )
+    # The recordings the conditions are compared on: the participants with both.
+    # Every row, unless --fit_cohort all kept the fitted condition's unpaired ones.
+    paired = pooled.paired_rows.tolist()
+    cmp_participants = [subject_participants[i] for i in paired]
+    cmp_conditions = [subject_conditions[i] for i in paired]
+    if len(paired) < len(subject_participants):
+        unpaired_rows = sorted(set(range(len(subject_participants))) - set(paired))
+        _logger.info(
+            f"fitted on {len(fit_rows)} {fit_condition.value} recording(s), "
+            f"{len(unpaired_rows)} without a pair "
+            f"({[subject_participants[i] for i in unpaired_rows]}); the conditions "
+            f"are compared on the {pooled.n_pairs} pair(s)"
+        )
 
     # Full montage, on raw then log power, then the ASSR ROI and the rest of the head,
     # raw then log — one load, every fit stored and drawn as its own variant. The fit
@@ -305,6 +360,11 @@ def run_corrca_condition_comparison(
         _logger.info(
             f"[{label}] pooled {data_4d.shape} (recordings × channels × freqs × times), "
             f"{pooled.n_pairs} participant(s) × {len(pooled.conditions)} condition(s)"
+            + (
+                f", plus {_n_rec - len(paired)} unpaired recording(s)"
+                if _n_rec > len(paired)
+                else ""
+            )
         )
 
         channel_names = list(topo_info.ch_names)
@@ -340,17 +400,21 @@ def run_corrca_condition_comparison(
             )
             if fit_condition is not None:
                 extras["corrca_fit_condition"] = np.asarray(fit_condition.value)
+                extras["corrca_fit_cohort"] = np.asarray(args.fit_cohort)
         else:
             corrca, alignment_note = reused
         sources, patterns = corrca.sources, corrca.patterns
+        # The paired rows, which every comparison below reads (all rows by default).
+        cmp_sources = _row_view(sources, paired)
+        cmp_patterns = _row_view(patterns, paired)
 
         rows_of = {
-            c: [i for i, rc in enumerate(subject_conditions) if rc == c]
+            c: [i for i, rc in enumerate(cmp_conditions) if rc == c]
             for c in condition_rows
         }
         group_isc, participant_isc = condition_isc(
-            {c: sources[rows] for c, rows in rows_of.items()},
-            {c: [subject_participants[i] for i in rows] for c, rows in rows_of.items()},
+            {c: cmp_sources[rows] for c, rows in rows_of.items()},
+            {c: [cmp_participants[i] for i in rows] for c, rows in rows_of.items()},
         )
         tests = (
             paired_condition_test(participant_isc, condition_rows)
@@ -425,9 +489,9 @@ def run_corrca_condition_comparison(
         _logger.info(f"[{label}] writing figures to {out_dir}")
 
         written = plot_participant_condition_topomaps(
-            patterns,
-            subject_participants,
-            subject_conditions,
+            cmp_patterns,
+            cmp_participants,
+            cmp_conditions,
             condition_rows,
             topo_info,
             n_ch,
@@ -445,8 +509,8 @@ def run_corrca_condition_comparison(
             """The whole-recording and stimulus-averaged TF grids, group and participant."""
             plot_condition_mean_tf_maps(
                 tf_sources,
-                subject_participants,
-                subject_conditions,
+                cmp_participants,
+                cmp_conditions,
                 condition_rows,
                 freqs,
                 times,
@@ -460,8 +524,8 @@ def run_corrca_condition_comparison(
             plt.close("all")
             drawn = plot_participant_condition_tf_maps(
                 tf_sources,
-                subject_participants,
-                subject_conditions,
+                cmp_participants,
+                cmp_conditions,
                 condition_rows,
                 freqs,
                 times,
@@ -488,8 +552,8 @@ def run_corrca_condition_comparison(
                 onset_tf, epoch_times, epoch_marks = averaged
                 plot_condition_mean_tf_maps(
                     onset_tf,
-                    subject_participants,
-                    subject_conditions,
+                    cmp_participants,
+                    cmp_conditions,
                     condition_rows,
                     freqs,
                     epoch_times,
@@ -504,8 +568,8 @@ def run_corrca_condition_comparison(
                 plt.close("all")
                 drawn += plot_participant_condition_tf_maps(
                     onset_tf,
-                    subject_participants,
-                    subject_conditions,
+                    cmp_participants,
+                    cmp_conditions,
                     condition_rows,
                     freqs,
                     epoch_times,
@@ -522,7 +586,7 @@ def run_corrca_condition_comparison(
                 write_condition_isc(
                     {c: onset_tf[rows] for c, rows in rows_of.items()},
                     {
-                        c: [subject_participants[i] for i in rows]
+                        c: [cmp_participants[i] for i in rows]
                         for c, rows in rows_of.items()
                     },
                     comp_indices,
@@ -535,7 +599,7 @@ def run_corrca_condition_comparison(
                 )
             return drawn
 
-        written += _draw_tf_maps(sources, prefix, shared)
+        written += _draw_tf_maps(cmp_sources, prefix, shared)
         # The full fit read through the ROI alone, then through the rest of the head. A
         # cut fit has only one of the two electrode sets, so it has no masked reading.
         masked_readings = (
@@ -556,7 +620,7 @@ def run_corrca_condition_comparison(
             )
             if masked_sources is not None:
                 written += _draw_tf_maps(
-                    masked_sources,
+                    _row_view(masked_sources, paired),
                     f"{prefix}{reading}_",
                     {**shared, "alignment_note": f"{note}; {alignment_note}"},
                 )
@@ -576,6 +640,34 @@ def run_corrca_condition_comparison(
             out_dir=out_dir,
             prefix=prefix,
         )
+        if args.shift_null > 0:
+            write_corrca_shift_null(
+                corrca,
+                fit_rows,
+                subject_participants,
+                subject_conditions,
+                {c.value: pooled.condition_onsets(c) for c in pooled.conditions},
+                freqs,
+                sfreq,
+                comp_indices,
+                n_surrogates=args.shift_null,
+                min_shift_s=args.shift_null_min_s,
+                seed=args.shift_null_seed,
+                electrode_mask=(
+                    None
+                    if alignment_note == CORRCA_ALIGNMENT_NOTE_NONE
+                    else corrca_anchor_mask(
+                        channel_names,
+                        coordinate_system,
+                        lenient_mask=args.lenient_mask,
+                    )
+                ),
+                label=label,
+                alignment_note=alignment_note,
+                out_dir=out_dir,
+                prefix=prefix,
+                logger=_logger,
+            )
         if not args.skip_influence:
             # The refits leave participants out of the data the filters were fitted
             # on, so a condition-fitted run refits, and reads, that condition alone.
@@ -672,6 +764,16 @@ def run(args: argparse.Namespace) -> None:
             "--conditions must name at least two distinct conditions; a joined run "
             f"pools them, got {args.conditions}."
         )
+    if args.fit_cohort == "all" and (
+        args.fit_condition is None
+        or ConditionVariants(args.fit_condition) not in CORRCA_ALL_VALID_FIT_RUNS
+    ):
+        raise ValueError(
+            "--fit_cohort all fits on every valid recording of one condition; give "
+            "--fit_condition "
+            + " or ".join(c.value for c in CORRCA_ALL_VALID_FIT_RUNS)
+            + f" (got {args.fit_condition})."
+        )
     if args.fit_condition is not None and args.fit_condition not in args.conditions:
         raise ValueError(
             f"--fit_condition {args.fit_condition} is not among --conditions "
@@ -682,6 +784,7 @@ def run(args: argparse.Namespace) -> None:
         f"conditions={args.conditions}, music_types={[m.value for m in music_types]}, "
         f"n_pca={args.n_pca}, gamma={args.gamma}, filters fitted on "
         f"{args.fit_condition or 'every recording'}"
+        + (" (every valid recording)" if args.fit_cohort == "all" else "")
     )
     for music_type in music_types:
         _logger.info(f"=== {music_type.value} ===")

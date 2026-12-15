@@ -107,7 +107,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Directory holding the `.evt` exports "
-            f"(default: {ProjectPaths.EVENTS_DIR})."
+            f"(default: {ProjectPaths.EVENTS_DIR}/<experiment>)."
         ),
     )
     parser.add_argument(
@@ -264,7 +264,7 @@ def main() -> int:
         )
         return 1
 
-    events_dir = args.events_dir or ProjectPaths.EVENTS_DIR
+    events_dir = args.events_dir or ProjectPaths.get_events_dir(experiment_name)
     output_path = args.output or ProjectPaths.get_marker_shift_mapping_path(
         experiment_name
     )

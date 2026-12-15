@@ -59,6 +59,11 @@ Figures (panels labelled ``CC <k>``):
     other weight zeroed) on the z-scored signal
   - ``non_roi_masked_*`` — the same with the ASSR electrodes zeroed instead; the two
     add up to the full maps. Only with ``--roi_masked``.
+  - ``shift_null/corrca_shift_null`` (+ ``_coherence``, ``.csv``, ``.npz``) — only
+    with ``--shift_null N``: the time-shift null of
+    ``run_corrca_condition_comparison.py``, with each participant's Placebo and
+    Psilocybin tracks shifted each on its own, so a track never rolls across the
+    splice into the other condition.
   - ``swapped_filter_*`` TF maps (the raw <-> log twin's filters on this fit's input)
     are drawn into this directory by ``run_corrca_snr_grid.py``, after every fit is
     stored, not here.
@@ -119,11 +124,14 @@ import numpy as np  # noqa: E402
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from scripts.analysis_common import (  # noqa: E402
+    CORRCA_ALIGNMENT_NOTE_NONE,
     CORRCA_MASKED_READINGS,
     CorrcaFit,
     drawn_components,
     add_corrca_condition_args,
+    add_corrca_shift_null_args,
     anchor_corrca_signs,
+    corrca_anchor_mask,
     corrca_plots_dir,
     corrca_refit_path,
     standardise_joined_tracks,
@@ -137,6 +145,7 @@ from scripts.analysis_common import (  # noqa: E402
     write_condition_isc,
     write_corrca_condition_report,
     write_corrca_influence,
+    write_corrca_shift_null,
 )
 from scripts.notebook_helpers import load_paired_condition_wavelets  # noqa: E402
 
@@ -206,6 +215,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "'joint' (kept), or 'none' (already standardised)."
         ),
     )
+    add_corrca_shift_null_args(parser)
     return parser
 
 
@@ -588,6 +598,42 @@ def run_corrca_condition_tracks(
             out_dir=out_dir,
             prefix=prefix,
         )
+        # run_corrca_individual_conditions.py's parser has no shift-null options.
+        if getattr(args, "shift_null", 0) > 0:
+            # Each condition track is shifted on its own; the 40 Hz read-out takes
+            # one row per (participant, condition), as the separate join's does.
+            edges = paired.boundaries
+            write_corrca_shift_null(
+                corrca,
+                None,
+                participants * len(condition_rows),
+                [c for c in condition_rows for _ in participants],
+                condition_onsets,
+                freqs,
+                sfreq,
+                comp_indices,
+                n_surrogates=args.shift_null,
+                min_shift_s=args.shift_null_min_s,
+                seed=args.shift_null_seed,
+                electrode_mask=(
+                    None
+                    if alignment_note == CORRCA_ALIGNMENT_NOTE_NONE
+                    else corrca_anchor_mask(
+                        channel_names,
+                        coordinate_system,
+                        lenient_mask=args.lenient_mask,
+                    )
+                ),
+                label=label,
+                alignment_note=alignment_note,
+                out_dir=out_dir,
+                prefix=prefix,
+                logger=_logger,
+                segments=list(zip(edges[:-1], edges[1:])),
+                readout_sources=np.concatenate(
+                    [sources_by_condition[c][..., :n_split] for c in condition_rows]
+                ),
+            )
         if not args.skip_influence:
 
             def _onset_maps(filters: np.ndarray):

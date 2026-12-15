@@ -134,6 +134,8 @@ class TestExclusionCategories:
             "missing_trials",
             "artifacts",
             "wrong_condition",
+            "orphan_bgin",
+            "incomplete_music",
         }
         values = {c.value for c in ExclusionCategories}
         assert values == expected

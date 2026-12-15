@@ -17,10 +17,31 @@ Two experiments, both live:
   (`stimulus_alignment.py`, `marker_shift.py`).
 
 Analysis stages 00-07 are complete. Stage 06b (`06b-corrca-condition-comparison`) is
-the CorrCA counterpart of stage 06, on the same joins and figures. Stage 08 (`src/models/`, a contrastive synchrony
+the CorrCA counterpart of stage 06, on the same joins and figures. Its
+`corrca_channel_placebo_fit_all` run (`--fit_cohort all`, `run_placebo_fit_all.pbs`)
+fits on every valid Placebo recording, unpaired ones included, compares the
+conditions on the pairs only, and adds a Placebo-only SNR grid on all of them. Stage 08 (`src/models/`, a contrastive synchrony
 model trained on the music wavelet power) opens the ML phase; it is a baseline meant to
 be iterated through its config, `config/models/contrastive_synchrony.yaml`. ASSR is its
-held-out validation set and is never trained on.
+held-out validation set and is never trained on. Stage 09
+(`09-component-combination`, `scripts/run_component_combination.py`) runs after a
+decomposition: it averages every signed subset of the max-abs-normalised CorrCA filters
+and keeps the mix that best separates Placebo from Psilocybin at 40 Hz (optionally plus
+the Placebo response), with a selection-aware swap null and leave-one-out.
+`--criterion tf_energy` (`run_tf_energy.pbs`) instead picks the mix on the whole
+Placebo − Psilocybin TF map (mean moderated t²) and tests its 40 Hz value one-sided,
+redoing the TF pick under every relabelling. `--selection_span whole`
+(`run_tf_energy_whole.pbs`) makes that pick once on the whole recording's binned map,
+with no onsets or baseline, for comparison. Both criteria also search continuous
+weights `c ∈ [−1, 1]^K` for the largest 40 Hz Pl − Ps and, separately, the largest
+Placebo 40 Hz value (in-sample ceilings, read exactly from per-trial component
+statistics) and mark them beside the binary picks (`--no_continuous` skips them).
+`scripts/run_pick_comparison.py` (`run_pick_comparison.pbs`, `src/analysis/pick_comparison.py`)
+compares every pick on one footing: picked on the 40 Hz value, the trial-mean onset TF
+map or the whole-recording map, by Placebo SNR or Pl − Ps, single CC, binary or
+continuous, each tested at 40 Hz for Placebo > 0 (Placebo sign flips) and Pl > Ps
+(condition swaps), with the procedure redone under every relabelling of each null
+(parallel workers).
 
 ## Environment
 
@@ -46,8 +67,9 @@ ruff format .                         # format
 Pipeline stages:
 
 ```bash
+python scripts/run_music_labels_export.py   # step 0: label xlsx -> data/events/psilo_music/*.csv
 python scripts/run_preprocessing.py --raw_processing --plot_results
-python scripts/run_time_alignment.py --condition Placebo --music_type CLASSIC
+python scripts/run_time_alignment.py --music_type CLASSIC   # both conditions at once
 python scripts/run_isc.py --music_type CLASSIC PSYTRANCE
 python scripts/run_mean_variance.py --music_type CLASSIC PSYTRANCE
 python scripts/run_analysis.py --analysis wavelet_power   # --analysis is required
@@ -76,11 +98,12 @@ practice, by three CLI scripts too).
 - **`preprocessing/`** — `channel_prep` → `filtering` → `ica` → `time_alignment` for
   `psilo_music`; `stimulus_alignment` and `marker_shift` carry the ASSR path.
   `pipeline.py` orchestrates. Uses MNE `Raw`/`Epochs`.
-- **`analysis/`** — 13 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
+- **`analysis/`** — 15 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
   z-scoring + IVA polarity), `corrca.py` (Correlated Component Analysis, stage 06b),
   `wavelet_jica.py`, `iva_quality.py`,
   `iva_condition_comparison.py`, `condition_tracks.py`, `assr_trials.py`,
-  `assr_variants.py`, `pca_polarity.py`, `data_representations.py` (`AnalysisData`), `summary.py`
+  `assr_variants.py`, `component_combination.py` and `pick_comparison.py` (stage 09),
+  `pca_polarity.py`, `data_representations.py` (`AnalysisData`), `summary.py`
   (`EEGSummarizedAnalyzer`). Input shape convention:
   `(n_subjects, n_channels, n_timepoints)`; wavelet tensors are
   `(n_subjects, n_channels, n_freqs, n_times)`.
@@ -190,7 +213,7 @@ but the order never changes. Band files are prefixed with the band name.
 
 ## HPC
 
-PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (66 of them), which is
+PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (67 of them), which is
 the only cluster target. Each template runs its script inside a container via a heredoc'd
 inner script. When adding one, copy an existing template's resource shape rather than inventing
 a new one, and keep the job in the stage directory matching its script.

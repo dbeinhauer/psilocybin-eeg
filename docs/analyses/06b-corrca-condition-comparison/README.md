@@ -15,6 +15,7 @@ compared panel for panel.
 | Decompose, compare, store: time axis (`JoinedTracks`) | `scripts/run_corrca_condition_tracks.py` | `run_condition_tracks.pbs` |
 | Decompose, store: each condition alone (§2) | `scripts/run_corrca_individual_conditions.py` | `run_individual_conditions.pbs` |
 | Decompose on Placebo, read both, compare, store: subject axis (§2) | `scripts/run_corrca_condition_comparison.py --fit_condition Placebo` | `run_placebo_fit.pbs` |
+| Decompose on every valid Placebo recording, compare on the pairs, store (§2) | `scripts/run_corrca_condition_comparison.py --fit_condition Placebo --fit_cohort all` | `run_placebo_fit_all.pbs` |
 | Decompose on Psilocybin, read both, compare, store: subject axis (§2) | `scripts/run_corrca_condition_comparison.py --fit_condition Psilocybin` | `run_psilocybin_fit.pbs` |
 | SNR / contrast grid on the stored components (§5) | `scripts/run_corrca_snr_grid.py` | the same job, second step |
 | Compare fits across `n_pca`, bands or joins, read-only (§5d) | `scripts/run_corrca_comparison.py` | `run_comparison.pbs` |
@@ -214,6 +215,33 @@ with `corrca_fit_condition` `"Psilocybin"`. Read together, the two runs bound th
 fitted-condition bias: an effect present in both directions is not one condition's
 filters reading the other.
 
+**`corrca_channel_placebo_fit_all`** is the Placebo-fitted run on **every valid Placebo
+recording** (`--fit_condition Placebo --fit_cohort all`, job `run_placebo_fit_all.pbs`).
+The join keeps only participants with both conditions: 12 for ASSR, while 15 Placebo
+recordings pass the exclusions (024, 031 and 036 have no valid Psilocybin recording).
+Here the Placebo block keeps all of them
+(`pool_condition_subjects(..., unpaired=[Placebo])`), so the filters are fitted on 15
+recordings, and the store holds the 3 extra Placebo rows beside the 24 paired ones.
+
+- **The comparison reads the pairs.** The synchrony tables and their paired test, the
+  condition grids (difference row included), the participant figures and the masked
+  readings all read the 12 pairs (`PooledConditionSubjects.paired_rows`), so they are
+  like for like with `corrca_channel_placebo_fit`. The ISC must: a leave-one-out ISC
+  against 14 other recordings in one condition and 11 in the other would favour the
+  first.
+- **The fit reads all of Placebo.** The fit's own ISC and shared patterns, the
+  influence check and the leave-subset-out refits use all 15 Placebo recordings, so the
+  refits leave out subsets of 15 (575 at sizes 1-3, against 298).
+- **Two SNR grids.** The job runs the grid twice. The two-condition pass reads the
+  pairs and writes the usual files: the unpaired rows are dropped, as any participant
+  missing from a condition is. The Placebo-only pass (`--conditions Placebo`) reads
+  all 15, tests the `snr` family only, and writes
+  `assr_snr_grid__corrca_channel_placebo_fit_all__Placebo__*` and `snr_grid_Placebo/`.
+  It is the Placebo SNR on every valid Placebo recording, still in-sample: every
+  recording it reads helped choose the filters.
+- The store adds `corrca_fit_cohort` (`"all"`); the figures go to
+  `JoinedPlaceboFitted_<MusicType>/<spectrum>/corrca_channel_placebo_fit_all*/`.
+
 ## 3. Synchrony per condition
 
 The read-out IVA has no counterpart for. For each condition, using the **same**
@@ -312,6 +340,62 @@ for the broadband join.
   onset response have different topographies, a broadband fit blends them. In that case
   restrict the band (`--band_range 30 50`).
 
+### Time-shift null: is the fit stimulus-locked synchrony?
+
+`--shift_null N` (`run_corrca_condition_comparison.py` and
+`run_corrca_condition_tracks.py`, off by default) asks how much
+of a fit depends on the recordings being aligned to each other. Each fitted recording
+is circularly shifted by its own random lag, at least `--shift_null_min_s` (2 s) from
+either end, and CorrCA is refitted. This is repeated N times (`--shift_null_seed`).
+The shift keeps everything inside a recording: its spectrum, its channel covariance and
+its own stimulus-locked response. Only the timing shared across recordings is lost.
+
+- **The tracks join.** A participant's row is their Placebo track followed by their
+  Psilocybin track. Each track is shifted on its own, so neither rolls across the
+  splice into the other condition, and every track loses its alignment as a
+  separate recording would.
+- **Exact and cheap.** A circular shift leaves every `R_kk` unchanged, so `R_w`, its
+  shrinkage and its retained subspace are the fit's. The fit's filters span and
+  whiten that subspace, so a shifted refit is the `K × K` eigenproblem of the shifted
+  **sources'** between-recording covariance (`corrca.shift_null_fits`). The channels
+  are never read again. The run logs how closely the sources reproduce the fit's ISC
+  (a check that they are the right basis).
+- **Read like the fit.** Each shifted fit's components get the fit's sign rule (the
+  shared pattern positive over the ASSR electrodes, `corrca.shift_null_signs`). They
+  are then read on the **unshifted** recordings, so the test compares filters, not
+  data:
+  - **ISC**: the shifted fit's own eigenvalue against the fit's, rank-matched.
+  - **Placebo 40 Hz**: the mean over the paired participants of the SNR grid's
+    `full` value. That value is, per trial, the 0–0.5 s mean minus the pre-onset
+    mean, divided by the pre-onset SD pooled over trials, then the median over
+    trials. Any weighting of the `K` components gives it exactly
+    (`component_combination.TrialStatistics`), so the null filters cost nothing to
+    read.
+  - **Placebo − Psilocybin 40 Hz**: the paired mean difference of the same value.
+  - The table also carries the participant t of both 40 Hz values.
+- **Per component and best.** Component *k* is compared with the shifted fits'
+  component *k*. The `best` row compares the largest value over all components with
+  each surrogate's largest, so it pays for picking a component after the fact. `p` is
+  one-sided, `(1 + #{null ≥ fit}) / (1 + N)`; `z` is in null SDs.
+- **What a result means.** An ISC above its null says the component is synchrony
+  across recordings, not merely how one recording's covariance is shaped. A 40 Hz
+  value above its null says that the alignment, not just the spatial structure of the
+  ASSR, is what led CorrCA to that response. The ASSR is broad and strong inside
+  every recording, so shifted fits also find some of it; the null's centre shows how
+  much. A Placebo − Psilocybin difference that is **not** above its null means the
+  difference does not need CorrCA: any filter in the fit's subspace shows it. That is
+  not evidence that the difference is absent; the condition-swap nulls of stage 09
+  test that.
+- **The near-periodic stimulus.** Onsets are 1.27 s apart (SD 9 ms), so a shift only
+  re-draws each recording's phase within the stimulus cycle. A surrogate whose
+  phases happen to cluster realigns part of the response. That is part of the null
+  of "no shared timing", not a flaw in it, but it is shown: `_coherence` plots each
+  shifted fit's ISC against `|mean exp(2πi · shift / period)|`, which is 1 for the
+  fit itself.
+- **Not covered: one strong participant.** Alignment carried by a single participant
+  still beats this null. The leave-one-participant-out influence (above) is the check
+  for that.
+
 ## 4. Outputs
 
 ```
@@ -326,6 +410,9 @@ plots/06b-corrca-condition-comparison/<JoinedSeparate|JoinedTracks>_<MusicType>/
             corrca_influence.png, corrca_heldout_isc.png, corrca_influence.csv
             corrca_onset_influence.png, corrca_onset_heldout_isc.png,
             corrca_onset_influence.csv
+        shift_null/                                          (--shift_null N)
+            corrca_shift_null.png, corrca_shift_null_coherence.png,
+            corrca_shift_null.csv, corrca_shift_null.npz
         participants/*_cc<k>_participants_*.png
 plots/06b-corrca-condition-comparison/IndividualConditions_<MusicType>/
     <broadband|bands>/corrca_channel_individual_conditions/<Condition>/pca_<n>/
@@ -333,6 +420,8 @@ plots/06b-corrca-condition-comparison/IndividualConditions_<MusicType>/
 plots/06b-corrca-condition-comparison/JoinedPlaceboFitted_<MusicType>/
     <broadband|bands>/corrca_channel_placebo_fit/pca_<n>/
         the same as the joins
+    <broadband|bands>/corrca_channel_placebo_fit_all/pca_<n>/
+        the same, compared on the pairs; + snr_grid_Placebo/ (every valid Placebo)
 plots/06b-corrca-condition-comparison/JoinedPsilocybinFitted_<MusicType>/
     <broadband|bands>/corrca_channel_psilocybin_fit/pca_<n>/
         the same as the joins

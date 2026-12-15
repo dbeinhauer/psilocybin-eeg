@@ -39,6 +39,10 @@ for the current contents of a stage rather than relying on this summary.
 ### Submitting Jobs
 
 ```bash
+# Before the psilo_music jobs, once (on the login node, takes seconds): export the
+# music label spreadsheets, which preprocessing and the time alignment read
+python scripts/run_music_labels_export.py
+
 # Full preprocessing with IC metadata and plots
 qsub jobs/metacentrum/00-preprocessing/run_full_preprocessing.pbs
 

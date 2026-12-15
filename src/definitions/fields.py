@@ -124,6 +124,20 @@ class MusicTypeVariants(Enum):
     ASSR = "ASSR"
 
 
+class MusicEventKinds(Enum):
+    """
+    Kinds of the hand-labelled music events in
+    ``data/events/psilo_music/events_<MusicType>.csv``
+    (see :mod:`src.preprocessing.music_labels`).
+    """
+
+    START = "start"  # The labelling's own start marker, not a musical event.
+    BEAT = "beat"  # A beat of the classical piece (the "Location N" markers).
+    KICK = "kick"  # A kick drum of the psytrance track.
+    BASS = "bass"  # An off-beat bass note of the psytrance track ("Basa").
+    SECTION = "section"  # A section boundary of the psytrance track ("E01 - ...").
+
+
 # All data types of the SingleDataMetadata values.
 SingleDataMetadataTypes = ConditionVariants | MusicTypeVariants | str
 
@@ -170,6 +184,7 @@ class ExclusionCategories(Enum):
         "wrong_condition"  # Recorded under the wrong measurement condition.
     )
     ORPHAN_BGIN = "orphan_bgin"  # `bgin` annotation label without corresponding stimulus label (fam+ in ASSR).
+    INCOMPLETE_MUSIC = "incomplete_music"  # The recording does not hold the music track plus its margin (src.preprocessing.music_labels.MUSIC_MARGIN_S) on both sides, e.g. it started after the music did.
 
 
 # Exclusion categories applied when *fitting* an alignment, per experiment.
@@ -178,14 +193,20 @@ class ExclusionCategories(Enum):
 # A recording dropped here can never be selected later, because it will not have been
 # aligned; and because the alignment trims to group minima, one bad recording degrades
 # the result for everyone. Only categories that would corrupt the fit belong here:
-# BAD_MUSIC (a wrong TAG channel wrecks the cross-correlation) and WRONG_CONDITION
-# (the recording is not what its metadata claims).
+# BAD_MUSIC (a wrong TAG channel wrecks the cross-correlation), INCOMPLETE_MUSIC (one
+# recording without the pre-/post-music margin removes it from every recording) and
+# WRONG_CONDITION (the recording is not what its metadata claims).
 #
-# Both the alignment scripts and
-# :meth:`~src.analysis.summary.EEGSummarizedAnalyzer.load_pre_alignment_data` read this,
-# so the stored crops and the wavelet cache are guaranteed to describe the same splice.
+# The alignment scripts, :class:`~src.analysis.summary.EEGSummarizedAnalyzer` (which
+# always excludes these, whatever an analysis asks for: an unaligned recording has no
+# crop to load) and :meth:`~src.analysis.summary.EEGSummarizedAnalyzer
+# .load_pre_alignment_data` read this, so the stored crops and the wavelet cache are
+# guaranteed to describe the same splice.
 ALIGNMENT_EXCLUSIONS: dict[ExperimentNames, tuple[ExclusionCategories, ...]] = {
-    ExperimentNames.PSILO_MUSIC: (ExclusionCategories.BAD_MUSIC,),
+    ExperimentNames.PSILO_MUSIC: (
+        ExclusionCategories.BAD_MUSIC,
+        ExclusionCategories.INCOMPLETE_MUSIC,
+    ),
     ExperimentNames.ASSR: (ExclusionCategories.WRONG_CONDITION,),
 }
 
@@ -275,6 +296,10 @@ class IvaVariants(Enum):
       join whose rows it carries.
     * :attr:`CORRCA_CHANNEL_PSILOCYBIN_FIT` (+ the same five) — the same with the
       filters fitted on the Psilocybin recordings alone.
+    * :attr:`CORRCA_CHANNEL_PLACEBO_FIT_ALL` (+ the same five) — the Placebo fit on
+      **every valid Placebo recording**, its participants without a Psilocybin
+      recording included. The store holds those extra Placebo rows beside the paired
+      ones; the condition comparison reads the pairs only.
     """
 
     CHANNEL = "iva_channel"
@@ -320,6 +345,14 @@ class IvaVariants(Enum):
     CORRCA_CHANNEL_PLACEBO_FIT_LOG = "corrca_channel_placebo_fit_log"
     CORRCA_CHANNEL_PLACEBO_FIT_LOG_ROI = "corrca_channel_placebo_fit_log_roi"
     CORRCA_CHANNEL_PLACEBO_FIT_LOG_NON_ROI = "corrca_channel_placebo_fit_log_non_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL = "corrca_channel_placebo_fit_all"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_ROI = "corrca_channel_placebo_fit_all_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_NON_ROI = "corrca_channel_placebo_fit_all_non_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG = "corrca_channel_placebo_fit_all_log"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG_ROI = "corrca_channel_placebo_fit_all_log_roi"
+    CORRCA_CHANNEL_PLACEBO_FIT_ALL_LOG_NON_ROI = (
+        "corrca_channel_placebo_fit_all_log_non_roi"
+    )
     CORRCA_CHANNEL_PSILOCYBIN_FIT = "corrca_channel_psilocybin_fit"
     CORRCA_CHANNEL_PSILOCYBIN_FIT_ROI = "corrca_channel_psilocybin_fit_roi"
     CORRCA_CHANNEL_PSILOCYBIN_FIT_NON_ROI = "corrca_channel_psilocybin_fit_non_roi"

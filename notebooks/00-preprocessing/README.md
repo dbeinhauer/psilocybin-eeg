@@ -18,7 +18,9 @@ EGI, Placebo/Psilocybin × CLASSIC/PSYTRANCE) and the **ASSR** dataset (annotate
 |---|---|
 | `raw_dataset_inspection.ipynb` | Metadata-level integrity check of a raw dataset *before* preprocessing |
 | `eeg_data_inspection.ipynb` | Interactive inspection of a single recording across preprocessing stages |
-| `time_alignment.ipynb` | Run and verify cross-correlation time alignment (music dataset, TAG channel) |
+| `time_alignment.ipynb` | Check the TAG time alignment the job wrote (music dataset, both conditions per piece) |
+| `tag_inversion_inspection.ipynb` | Excluded TAGs that are the music upside down: PSI036 B PSYTRANCE in depth, then every recording excluded only for `bad_music` tried as recorded and flipped |
+| `music_label_alignment.ipynb` | Place the hand-labelled music events (beats, kicks, sections; `data/events/psilo_music/events_<MusicType>.csv`) on each label's time base via the TAG channel, and inspect the fit (`src/preprocessing/music_labels.py`) |
 | `stimulus_alignment.ipynb` | Run and verify two-stage stimulus alignment (ASSR dataset, `fam+` markers) |
 | `assr_data_inspection.ipynb` | Inspect ASSR annotation labels, counts, and stimulus-onset timing |
 | `assr_annotation_discrepancy.ipynb` | Diagnose why the MNE-read `fam+` markers disagree with the `.evt` event exports |
@@ -49,15 +51,35 @@ and topographies; and visualise the sensor layout.
 
 ### `time_alignment.ipynb` — TAG-channel time alignment (music dataset)
 
-Runs and verifies cross-correlation-based time alignment across participants
-using the TAG (stimulus marker) channel. Plots per-participant cross-correlation
-curves, overlays aligned TAG signals, compares aligned vs. unaligned, and shows
-the pairwise correlation heatmap. Optionally crops and saves the aligned
-(`cropped`) recordings. Includes a per-participant Global Field Power overlay
-that flags amplitude outliers for possible exclusion.
+Checks the alignment `scripts/run_time_alignment.py` wrote to `cropped/` (one per
+piece, Placebo and Psilocybin together): one length for every track, the residual lag
+of each TAG against a reference (0 ms, at most a sample), cross-correlation curves of
+the worst recordings, and TAG overlays at the music start, middle and end. Read-only:
+it never re-fits or re-crops. Also a per-participant Global Field Power overlay that
+flags amplitude outliers, and the bad-music TAGs against the included ones (full trace
+plus zoomed windows).
 
-> Parameters: `CONDITION`, `MUSIC_TYPE`, `EXCLUSION_CATEGORIES`,
-> `PLOT_WINDOW_SEC`, `CROSSCORR_MAX_LAG_SEC`, `REUSE_ALIGNMENT`.
+> Parameters: `MUSIC_TYPE`, `CROSSCORR_MAX_LAG_SEC`, `N_CROSSCORR_PLOTS`,
+> `PLOT_WINDOW_SEC`, `ZOOM_SEC`, `ZOOM_AT`.
+
+### `tag_inversion_inspection.ipynb` — An excluded TAG that is the music upside down
+
+`PSI036_EEGB_MUSIC_PSYTRANCE` is excluded as `bad_music`, but its TAG is the music
+inverted (downward transients, skew −2.9). The aligner takes the largest *positive*
+cross-correlation, so it cannot place it. Aligned without the sign — the flipped
+waveform, the envelope, and the hand labels fitted on its own TAG — all three give the
+same shift to the sample, the breakdowns confirm the beat, the residual against all 37
+aligned recordings is 0–1 ms, and it covers the shared crop.
+
+Part 2 tries every recording excluded only for `bad_music` (both music types), as
+recorded and flipped, with the same checks. Two align, both inverted:
+`PSI036_EEGB_MUSIC_PSYTRANCE` and `PSI036_EEGB_MUSIC_CLASSIC` (same session). The other
+seven carry no music on the TAG (r ≈ 0.02–0.06 either way up). The time alignment now
+aligns an inverted TAG on its mirrored waveform, so including the two needs only their
+exclusion lines removed and the alignment and wavelet store rerun.
+
+> Parameters: `RECORDING`, `MUSIC_TYPE`, `REFERENCE` (Part 1), `SAME_SHIFT_MS`,
+> `MAX_RESIDUAL_MS` (Part 2).
 
 ### `stimulus_alignment.ipynb` — Stimulus alignment (ASSR dataset)
 
@@ -85,7 +107,7 @@ orphan `bgin` markers not followed by a `fam+`.
 ### `assr_annotation_discrepancy.ipynb` — Why the markers are late
 
 Checks the `fam+` annotations MNE reads from the raw EDF against the
-recording-native `.evt` exports in `data/events/` (microsecond event times, one
+recording-native `.evt` exports in `data/events/assr/` (microsecond event times, one
 file per recording), and asks whether the known marker error is *systematic* or
 *random*. Walks one recording event by event, then scans all 38: per-recording
 shift, within-recording residual, `bgin` as a cross-check, the mechanism, and
@@ -100,7 +122,7 @@ is the exact source of the ≈ −0.4 s lag that `assr_stimulus_onset_offset.ipy
 measured by ITC and froze into `AssrEpoch.MARKER_ONSET_OFFSET_S`; the global
 constant leaves a per-subject residual spanning 83 ms (> 3 cycles at 40 Hz).
 
-> Needs `data/events/*.evt`. Diagnostic only — changes nothing on disk.
+> Needs `data/events/assr/*.evt`. Diagnostic only — changes nothing on disk.
 
 ### `assr_stimulus_timing_verification.ipynb` — Are the stored onsets right?
 

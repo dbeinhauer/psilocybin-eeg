@@ -62,8 +62,11 @@ def plot_shared_topomaps(
     contours: int = 4,
     cmap="RdBu_r",
     title: str = "Shared CorrCA topographies (pooled fit)",
+    panel_names: Optional[Sequence[str]] = None,
+    value_label: str = "ISC",
+    n_cols: Optional[int] = None,
 ):
-    """One row of shared channel maps, one column per component.
+    """Shared channel maps, one panel per component: one row, or rows of *n_cols*.
 
     Draws the forward patterns by default; the filters (``CorrcaResult.filters.T``)
     go through the same layout with their own *title*. Each panel is on its own
@@ -85,6 +88,10 @@ def plot_shared_topomaps(
     :param cmap: Colour map (a name or a ``Colormap``), on each panel's symmetric
         scale.
     :param title: Figure title, before the dataset label.
+    :param panel_names: Per map (indexed like *patterns*), its panel name; default
+        ``"CC k"``.
+    :param value_label: What *isc* holds, named in each panel title.
+    :param n_cols: Panels per row; default all in one row.
     :return: The figure, or ``None`` when *comp_indices* is empty.
     """
     from mne.viz import plot_topomap
@@ -93,27 +100,33 @@ def plot_shared_topomaps(
     if not comp_indices:
         return None
     topo_info = topo_info_subset(info, n_channels)
+    n_cols = len(comp_indices) if n_cols is None else min(n_cols, len(comp_indices))
+    n_rows = -(-len(comp_indices) // n_cols)
     fig, axes = plt.subplots(
-        1,
-        len(comp_indices),
-        figsize=(2.4 * len(comp_indices), 3.0),
+        n_rows,
+        n_cols,
+        figsize=(2.4 * n_cols, 3.0 * n_rows),
         squeeze=False,
         layout="constrained",
     )
+    axes = axes.ravel()
+    for ax in axes[len(comp_indices) :]:
+        ax.axis("off")
     for j, k in enumerate(comp_indices):
         vlim = safe_vlim(patterns[k])
         plot_topomap(
             patterns[k],
             topo_info,
-            axes=axes[0, j],
+            axes=axes[j],
             show=False,
             cmap=cmap,
             vlim=(-vlim, vlim),
             contours=contours,
             image_interp=image_interp,
         )
-        axes[0, j].set_title(
-            f"{COMPONENT_PREFIX} {k + 1}\nISC {isc[k]:.3f}  (|max| {vlim:.3g})",
+        name = f"{COMPONENT_PREFIX} {k + 1}" if panel_names is None else panel_names[k]
+        axes[j].set_title(
+            f"{name}\n{value_label} {isc[k]:.3f}  (|max| {vlim:.3g})",
             fontsize=8,
         )
     title = f"{title} — {label}"
@@ -1442,5 +1455,142 @@ def plot_comparison_tf_maps(
         axes[r, 0].set_ylabel(f"{label}\n{condition}\nFrequency (Hz)", fontsize=8)
         previous = label
     fig.suptitle(title, fontsize=10)
+    save_fig(fig, save_path)
+    return fig
+
+
+#: Colour of the fit's own value against its shift null.
+OBSERVED_COLOR = "black"
+#: Colour of the null samples.
+NULL_COLOR = "0.72"
+
+
+def plot_shift_null(
+    observed: Mapping[str, np.ndarray],
+    null: Mapping[str, np.ndarray],
+    table: pd.DataFrame,
+    comp_indices: Sequence[int],
+    metric_labels: Mapping[str, str],
+    *,
+    label: str,
+    alignment_note: Optional[str] = None,
+    save_path: Optional[Path] = None,
+    component_prefix: str = COMPONENT_PREFIX,
+    bins: int = 30,
+):
+    """The fit's value of every metric against the fits on shifted recordings.
+
+    Rows are the metrics of *metric_labels* (in its order), columns the drawn
+    components plus ``best`` (the largest value over all components, against each
+    surrogate's largest). Each panel is the null histogram with its 95th percentile
+    dashed and the fit's value as a solid line; the title carries the table's
+    one-sided ``p`` and ``z``.
+
+    :param observed: Metric → ``(K,)``.
+    :param null: Metric → ``(N, K)``, rank-matched to *observed*.
+    :param table: :func:`~src.analysis.corrca.shift_null_table` of the two.
+    :param comp_indices: 0-based components to draw.
+    :param metric_labels: Metric → row label; metrics missing from *observed* are
+        skipped.
+    """
+    metrics = [m for m in metric_labels if m in observed]
+    columns = [(f"{component_prefix} {k + 1}", k) for k in comp_indices]
+    columns.append(("best", None))
+    n_surrogates = next(iter(null.values())).shape[0]
+    fig, axes = plt.subplots(
+        len(metrics),
+        len(columns),
+        figsize=(2.6 * len(columns), 2.1 * len(metrics)),
+        squeeze=False,
+        layout="constrained",
+    )
+    rows = table.set_index(["metric", "component"])
+    for i, metric in enumerate(metrics):
+        obs = np.asarray(observed[metric], dtype=float)
+        dist = np.asarray(null[metric], dtype=float)
+        for j, (name, k) in enumerate(columns):
+            ax = axes[i, j]
+            sample = dist[:, k] if k is not None else np.nanmax(dist, axis=1)
+            value = obs[k] if k is not None else np.nanmax(obs)
+            sample = sample[np.isfinite(sample)]
+            lo, hi = np.min([*sample, value]), np.max([*sample, value])
+            pad = 0.05 * (hi - lo) if hi > lo else 1.0
+            ax.hist(
+                sample,
+                bins=np.linspace(lo - pad, hi + pad, bins + 1),
+                color=NULL_COLOR,
+                edgecolor="white",
+                linewidth=0.5,
+            )
+            row = rows.loc[(metric, name)]
+            ax.axvline(row.null_q95, color="0.35", ls="--", lw=1.0)
+            ax.axvline(value, color=OBSERVED_COLOR, lw=2.0)
+            ax.set_title(f"{name}: p = {row.p:.3g}, z = {row.z:.1f}", fontsize=9)
+            ax.tick_params(labelsize=8)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            if j == 0:
+                ax.set_ylabel(metric_labels[metric], fontsize=9)
+    handles = [
+        plt.Rectangle((0, 0), 1, 1, color=NULL_COLOR),
+        plt.Line2D([], [], color="0.35", ls="--", lw=1.0),
+        plt.Line2D([], [], color=OBSERVED_COLOR, lw=2.0),
+    ]
+    fig.legend(
+        handles,
+        [f"shifted fits (n = {n_surrogates})", "null 95th percentile", "this fit"],
+        loc="outside lower center",
+        ncol=3,
+        frameon=False,
+        fontsize=9,
+    )
+    title = f"{label}: CorrCA against fits on circularly shifted recordings"
+    if alignment_note:
+        title += f"\n{alignment_note}"
+    fig.suptitle(title, fontsize=10)
+    save_fig(fig, save_path)
+    return fig
+
+
+def plot_shift_null_coherence(
+    coherence: np.ndarray,
+    null_isc: np.ndarray,
+    observed_isc: np.ndarray,
+    comp_indices: Sequence[int],
+    *,
+    label: str,
+    save_path: Optional[Path] = None,
+    component_prefix: str = COMPONENT_PREFIX,
+):
+    """Each shifted fit's ISC against how well its shifts realign the stimulus.
+
+    The stimulus is close to periodic, so a shift realigns it modulo its period;
+    *coherence* (:func:`~src.analysis.corrca.phase_coherence`) is 1 when every
+    recording lands on the same phase. The fit itself sits at 1. A null ISC that
+    climbs with coherence is stimulus-locked synchrony the shifts did not remove.
+
+    :param coherence: ``(N,)`` per surrogate.
+    :param null_isc: ``(N, K)``.
+    :param observed_isc: ``(K,)`` the fit's ISC.
+    """
+    fig, axes = plt.subplots(
+        1,
+        len(comp_indices),
+        figsize=(2.8 * len(comp_indices), 2.6),
+        squeeze=False,
+        layout="constrained",
+        sharex=True,
+    )
+    for ax, k in zip(axes[0], comp_indices):
+        ax.scatter(coherence, null_isc[:, k], s=10, color=NULL_COLOR, edgecolor="none")
+        ax.scatter([1.0], [observed_isc[k]], s=60, marker="*", color=OBSERVED_COLOR)
+        ax.set_title(f"{component_prefix} {k + 1}", fontsize=9)
+        ax.set_xlabel("stimulus phase coherence", fontsize=8)
+        ax.set_xlim(0.0, 1.05)
+        ax.tick_params(labelsize=8)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    axes[0, 0].set_ylabel("ISC (fit)", fontsize=9)
+    fig.suptitle(f"{label}: shifted fits (grey) against the fit (star)", fontsize=10)
     save_fig(fig, save_path)
     return fig

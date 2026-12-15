@@ -107,12 +107,19 @@ class EEGSummarizedAnalyzer(LoggerMixin):
         self.conditions = conditions
         self.exclusion_categories = exclusion_categories
 
+        # A recording left out of the alignment has no crop of the current time base,
+        # so it is excluded whatever this analysis asks for.
+        alignment_exclusions = [
+            category
+            for category in ALIGNMENT_EXCLUSIONS.get(experiment_name, ())
+            if category not in self.exclusion_categories
+        ]
         self.filtered_df = DatasetFilter.filter_dataset_by_all_categories(
             self.dataset_handler.dataset_metadata,
             self.dataset_handler.excluded_participants_metadata,
             self.music_types,
             self.conditions,
-            self.exclusion_categories,
+            list(self.exclusion_categories) + alignment_exclusions,
         )
 
         self.data: Optional[np.ndarray] = None

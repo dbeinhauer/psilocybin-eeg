@@ -5,6 +5,13 @@ It uses the TAG (music/stimulus) channel to cross-correlate signals and determin
 temporal offsets between recordings, enabling consistent time-locked analysis across
 all participants in the experiment.
 
+A TAG may be recorded with inverted polarity (the music upside down: downward
+transients where every other TAG has upward ones). It then correlates *negatively* with
+the others at the true lag, so the aligner scores every pair by the correlation's
+magnitude and keeps its sign: a TAG that matches the reference with the sign opposite
+to the majority's is inverted (:attr:`TimeAligner.inverted`). Only its shift is used,
+so nothing is flipped on disk; see ``notebooks/00-preprocessing/tag_inversion_inspection.ipynb``.
+
 Key classes:
     - TAGObject: Container for TAG signal data and metadata.
     - TimeAligner: Performs cross-correlation-based alignment of TAG signals
@@ -51,14 +58,18 @@ class TimeAligner(LoggerMixin):
         self.all_tags = all_tags
         self.sfreq = sfreq
 
-        # Correlation matrix and lag matrix (for highest correlation) between all pairs of the TAG signals.
+        # Signed correlation (at the largest magnitude) and its lag between all pairs of
+        # the TAG signals.
         self.corr_matrix, self.lag_matrix = (
             self._compute_all_signal_cross_correlations()
         )
 
-        # Reference signal index (the one with the highest average correlation to all others),
-        # and the shifts needed to align all signals to this reference.
+        # Reference signal index (the one with the highest average correlation magnitude
+        # to all others), and the shifts needed to align all signals to this reference.
         self.reference_idx, self.shifts = self._find_reference_signal()
+
+        # Per signal, whether its TAG is recorded with inverted polarity.
+        self.inverted = self._find_inverted_signals()
 
         # Common overlapping region across all signals after applying the shifts to the reference signal.
         self.start, self.end = self._find_latest_start_and_earliest_end_of_signals()
@@ -68,7 +79,12 @@ class TimeAligner(LoggerMixin):
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute the cross-correlation between all pairs of TAG signals and determine the optimal lag for alignment.
-        :return: Correlation matrix and lag matrix for all pairs of TAG signals
+
+        The lag is where the correlation is largest in **magnitude**, and the matrix
+        keeps the correlation's sign there, so a pair with one inverted TAG aligns at
+        its true lag with a negative entry.
+
+        :return: Signed correlation matrix and lag matrix for all pairs of TAG signals
         """
         n = len(self.all_tags)
         signals = [tag.tag_signal for tag in self.all_tags]
@@ -87,7 +103,7 @@ class TimeAligner(LoggerMixin):
 
                 corr_normalized = corr / max(len(s1_norm), len(s2_norm))
 
-                best_lag_idx = np.argmax(corr_normalized)
+                best_lag_idx = np.argmax(np.abs(corr_normalized))
                 best_corr = corr_normalized[best_lag_idx]
                 best_lag = lags[best_lag_idx]
 
@@ -104,7 +120,7 @@ class TimeAligner(LoggerMixin):
         others will be aligned (the one with the highest average correlation to all others).
         :return: Index of the reference signal and shifts for alignment.
         """
-        avg_correlation = self.corr_matrix.mean(axis=1)
+        avg_correlation = np.abs(self.corr_matrix).mean(axis=1)
         reference_idx = np.argmax(avg_correlation)
         shifts = self.lag_matrix[reference_idx]
 
@@ -113,6 +129,29 @@ class TimeAligner(LoggerMixin):
         )
         self.logger.info(f"Average correlations: {np.round(avg_correlation, 4)}")
         return int(reference_idx), shifts
+
+    def _find_inverted_signals(self) -> np.ndarray:
+        """
+        Flag the TAGs recorded with inverted polarity.
+
+        Polarity is relative: a signal is inverted when it matches the reference with
+        the sign opposite to the majority's (so an inverted reference is caught too).
+
+        :return: Boolean array, one entry per signal.
+        """
+        signs = np.sign(self.corr_matrix[self.reference_idx])
+        signs[self.reference_idx] = 1.0
+        majority = 1.0 if (signs > 0).sum() >= (signs < 0).sum() else -1.0
+        inverted = signs != majority
+        if inverted.any():
+            self.logger.warning(
+                "TAG recorded with inverted polarity, aligned on its mirrored "
+                "waveform: "
+                + ", ".join(
+                    tag.filename for tag, flag in zip(self.all_tags, inverted) if flag
+                )
+            )
+        return inverted
 
     def _find_latest_start_and_earliest_end_of_signals(
         self,
@@ -127,10 +166,13 @@ class TimeAligner(LoggerMixin):
             self.shifts
         )  # latest start across all signals (just the highest shift).
 
-        # Earliest end across signals is determined by the lowest index of the ends after shifts are applied.
+        # Signal i's sample k sits at reference index k + shift_i (see
+        # get_crop_indices_for_signal), so it ends at shift_i + len_i. The -1 keeps
+        # crop_all_raw_to_alignment's inclusive MNE crop (end - start + 1 samples)
+        # inside the shortest-ending signal.
         signals = [tag.tag_signal for tag in self.all_tags]
-        ends = [start + len(sig) - shift for sig, shift in zip(signals, self.shifts)]
-        end = min(ends)
+        ends = [shift + len(sig) for sig, shift in zip(signals, self.shifts)]
+        end = min(ends) - 1
 
         return start, end
 

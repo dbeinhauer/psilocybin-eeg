@@ -16,6 +16,7 @@ why — the reasoning that is too long to sit in a notebook cell or a docstring.
 | `06b-corrca-condition-comparison` | [README](06b-corrca-condition-comparison/README.md) |
 | `07-ica-condition-comparison` | [README](07-ica-condition-comparison/README.md) |
 | `08-contrastive-synchrony` | [README](08-contrastive-synchrony/README.md) |
+| `09-component-combination` | [README](09-component-combination/README.md) |
 
 ## What goes where
 

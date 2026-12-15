@@ -426,6 +426,10 @@ def plot_condition_mean_topomaps(
     return fig
 
 
+def _component_name(k: int, prefix: str, names: Optional[Sequence[str]] = None) -> str:
+    return f"{prefix} {k + 1}" if names is None else names[k]
+
+
 def plot_condition_mean_tf_maps(
     sources: np.ndarray,
     subject_participants: Sequence[str],
@@ -445,6 +449,7 @@ def plot_condition_mean_tf_maps(
     scale_indices: Optional[Sequence[int]] = None,
     equalize: bool = True,
     save_path: Optional[Path] = None,
+    component_names: Optional[Sequence[str]] = None,
 ):
     """Condition-mean component TF maps: rows = conditions, columns = components.
 
@@ -470,6 +475,8 @@ def plot_condition_mean_tf_maps(
         stimulus onset and offset of an onset-averaged epoch.
     :param alignment_note: What resolved the per-recording sign, named in the title.
     :param component_prefix: Component label, e.g. ``"IC"`` (IVA) or ``"CC"`` (CorrCA).
+    :param component_names: Per source (indexed like *sources*), the column title in
+        place of ``"<prefix> k"``; file names keep the prefix.
     :param scale_indices: Components each participant's equal-weighting scale is
         measured over; ``None`` uses *comp_indices*. Pass every fitted component to
         draw a subset of columns with the same group means as the full grid.
@@ -541,7 +548,9 @@ def plot_condition_mean_tf_maps(
             )
             if i == 0:
                 axes[i, j].set_title(
-                    f"{component_prefix} {k + 1}\n(|max| {vlims[k]:.3g})", fontsize=8
+                    f"{_component_name(k, component_prefix, component_names)}\n"
+                    f"(|max| {vlims[k]:.3g})",
+                    fontsize=8,
                 )
             elif is_difference:
                 axes[i, j].set_title(f"|max| {vlim:.3g}", fontsize=6)
@@ -755,6 +764,7 @@ def plot_participant_condition_tf_maps(
     alignment_note: Optional[str] = None,
     component_prefix: str = "IC",
     equalize: bool = True,
+    component_names: Optional[Sequence[str]] = None,
 ) -> list[Path]:
     """One figure per component: every participant's TF map, condition per row.
 
@@ -784,6 +794,8 @@ def plot_participant_condition_tf_maps(
     :param component_prefix: Component label, e.g. ``"IC"`` (IVA) or ``"CC"`` (CorrCA).
     :param equalize: Rescale each participant to equal weight first; ``False`` for maps
         already in a common unit (trial-normalised, baseline SD).
+    :param component_names: Per source, the title in place of ``"<prefix> k"``; file
+        names keep the prefix.
     :return: One path per component, in *comp_indices* order.
     :raises ValueError: If the shapes and the bookkeeping disagree.
     """
@@ -901,7 +913,8 @@ def plot_participant_condition_tf_maps(
             else f"one row ({conditions[0]}), column = participant (by ID)"
         )
         fig.suptitle(
-            f"{component_prefix} {k + 1} —component TF map per participant — {label}\n"
+            f"{_component_name(k, component_prefix, component_names)} —component TF "
+            f"map per participant — {label}\n"
             f"{row_note}  |  "
             f"{_weighting_note(equalize)}, shared |source| ≤ {vlim:.3g}"
             f"{'' if alignment_note is None else f'  |  sign: {alignment_note}'}",

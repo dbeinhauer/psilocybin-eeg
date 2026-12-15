@@ -207,3 +207,56 @@ def test_condition_fit_is_its_own_run_on_every_recording(
     # The refits leave out that condition's participants: one row each.
     with np.load(corrca_refit_path(loaded.path)) as refits:
         assert len(refits["participants"]) == 3
+
+
+def test_placebo_fit_on_every_valid_recording(tmp_path, stub_loaders):
+    """--fit_cohort all fits on every Placebo recording, the unpaired one included,
+    stores it, and compares the conditions on the pairs only."""
+    store = tmp_path / "store"
+    variant = IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL
+    main(
+        _argv(
+            tmp_path / "plots",
+            "--n_pairs",
+            "4",  # every participant: 3 pairs and one Placebo-only
+            "--fit_condition",
+            "Placebo",
+            "--fit_cohort",
+            "all",
+            "--skip_onset_average",
+            "--store_components",
+            "--store_dir",
+            str(store),
+        )
+    )
+    loaded = load_iva_components(
+        experiment=ExperimentNames.ASSR,
+        condition=ConditionVariants.JOINED_SEPARATE,
+        variant=variant,
+        music_type=MusicTypeVariants.ASSR,
+        n_pca=N_PCA,
+        processed_data_dir=store,
+    )
+    conditions = list(loaded.subject_conditions)
+    assert conditions.count("Placebo") == 4 and conditions.count("Psilocybin") == 3
+    assert str(loaded.extras["corrca_fit_cohort"]) == "all"
+    with np.load(corrca_refit_path(loaded.path)) as refits:
+        assert len(refits["participants"]) == 4  # refits leave out every fitted one
+    out = (
+        tmp_path
+        / "plots"
+        / _STAGE_DIR
+        / "JoinedPlaceboFitted_ASSR"
+        / "broadband"
+        / variant.value
+        / f"pca_{N_PCA}"
+    )
+    per_participant = pd.read_csv(out / "corrca_participant_isc.csv")
+    tests = pd.read_csv(out / "corrca_condition_isc_test.csv")
+    assert len(per_participant) == 3 * 2 * N_PCA  # the pairs only
+    assert list(tests["n_pairs"]) == [3] * N_PCA
+
+
+def test_every_valid_recording_needs_the_placebo_fit(tmp_path, stub_loaders):
+    with pytest.raises(ValueError, match="every valid recording"):
+        main(_argv(tmp_path, "--fit_condition", "Psilocybin", "--fit_cohort", "all"))

@@ -1498,3 +1498,255 @@ def low_topography_flags(pattern_r: np.ndarray) -> np.ndarray:
     else:
         flags[finite] = drop[finite] >= MIN_TOPOGRAPHY_DROP
     return flags
+
+
+# ---------------------------------------------------------------------------
+# Time-shift null
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ShiftNull:
+    """CorrCA refitted on recordings circularly shifted against each other.
+
+    Component *j* of surrogate *i* has the filter ``filters @ rotations[i, :, j]``,
+    *filters* being the fit the null was drawn for (oriented, ``(D, K)``).
+
+    :param shifts: ``(N, S)`` the shift of every fitted recording, in samples, or
+        ``(N, S, G)`` one per time segment of each.
+    :param isc: ``(N, K)`` each shifted fit's ISC, descending.
+    :param rotations: ``(N, K, K)`` the shifted fits' filters in the basis of the
+        fit's own filters, one column per component.
+    """
+
+    shifts: np.ndarray
+    isc: np.ndarray
+    rotations: np.ndarray
+
+    @property
+    def n_surrogates(self) -> int:
+        return self.isc.shape[0]
+
+    def oriented(self, signs: np.ndarray) -> ShiftNull:
+        """Copy with surrogate *i*'s component *j* multiplied by ``signs[i, j]``."""
+        signs = np.asarray(signs, dtype=float)
+        if signs.shape != self.isc.shape or not np.all(np.abs(signs) == 1.0):
+            raise ValueError(
+                f"signs must be {self.isc.shape} entries of ±1; got {signs.shape}."
+            )
+        return replace(self, rotations=self.rotations * signs[:, None, :])
+
+    def weights(self) -> np.ndarray:
+        """``(N · K, K)`` every null component as a weighting of the fit's ones."""
+        n, k, _ = self.rotations.shape
+        return self.rotations.transpose(0, 2, 1).reshape(n * k, k)
+
+
+def draw_circular_shifts(
+    n_surrogates: int,
+    n_subjects: int,
+    n_times: int | Sequence[int],
+    min_shift: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Independent circular shifts in ``[min_shift, length - min_shift]``.
+
+    :param n_times: The recording length → ``(N, S)``, or one length per time
+        segment → ``(N, S, G)``, each segment drawn on its own length.
+    :raises ValueError: If an interval is empty or *n_surrogates* < 1.
+    """
+    if n_surrogates < 1:
+        raise ValueError(f"n_surrogates must be >= 1; got {n_surrogates}.")
+    lengths = [int(n_times)] if np.ndim(n_times) == 0 else [int(n) for n in n_times]
+    if min_shift < 0 or min(lengths) - 2 * min_shift < 0:
+        raise ValueError(
+            f"min_shift={min_shift} leaves no shift in a {min(lengths)}-sample "
+            "recording or segment."
+        )
+    shifts = np.stack(
+        [
+            rng.integers(
+                min_shift, n - min_shift, size=(n_surrogates, n_subjects), endpoint=True
+            )
+            for n in lengths
+        ],
+        axis=-1,
+    )
+    return shifts[..., 0] if np.ndim(n_times) == 0 else shifts
+
+
+def _rolled_sum_into(acc: np.ndarray, y: np.ndarray, shift: int) -> None:
+    """``acc += np.roll(y, shift, axis=-1)`` without materialising the roll."""
+    n = y.shape[-1]
+    shift %= n
+    if shift == 0:
+        acc += y
+        return
+    acc[..., shift:] += y[..., : n - shift]
+    acc[..., :shift] += y[..., n - shift :]
+
+
+def shift_null_fits(
+    sources: np.ndarray,
+    shifts: np.ndarray,
+    *,
+    rows: Sequence[int] | None = None,
+    segments: Sequence[tuple[int, int]] | None = None,
+) -> ShiftNull:
+    """Refit CorrCA on the fitted recordings, each circularly shifted along time.
+
+    A circular shift leaves every recording's own covariance ``R_kk`` unchanged, so
+    ``R_w``, its shrinkage and its retained subspace are those of the fit, and the
+    filters of the fit span that subspace and whiten it. The shifted fit is then
+    the eigenproblem of the ``(K, K)`` between-recording covariance of the shifted
+    **sources**: exact, without going back to the channels. Only the alignment
+    across recordings is destroyed; each recording keeps its own spectrum, its own
+    stimulus-locked response and its own channel covariance.
+
+    :param sources: ``(S, K, ..., T)`` every recording's sources through the fit's
+        filters (e.g. :attr:`CorrcaDecomposition.sources`, ``(S, K, F, T)``); time
+        last, every other trailing axis a block of samples shifted together. Read
+        one recording at a time, never copied whole.
+    :param shifts: ``(N, len(rows))`` shift of every fitted recording, in samples;
+        ``(N, len(rows), G)`` with *segments*.
+    :param rows: The recordings the filters were fitted on, in *shifts*' column
+        order; ``None`` takes every one.
+    :param segments: ``[start, stop)`` time spans shifted each on its own, e.g. the
+        condition tracks of a time-concatenated join. Any reordering of a
+        recording's own samples keeps ``R_kk``, so the fit stays exact. ``None``
+        shifts the whole time axis as one.
+    :return: The :class:`ShiftNull`, components sorted by descending ISC.
+    :raises ValueError: If fewer than two recordings are fitted or *shifts* does
+        not match them.
+    """
+    rows = list(range(sources.shape[0])) if rows is None else [int(r) for r in rows]
+    shifts = np.asarray(shifts, dtype=np.int64)
+    spans = [(0, sources.shape[-1])] if segments is None else list(segments)
+    per_span = shifts.reshape(*shifts.shape, 1) if segments is None else shifts
+    if (
+        len(rows) < 2
+        or per_span.ndim != 3
+        or per_span.shape[1:] != (len(rows), len(spans))
+    ):
+        raise ValueError(
+            f"need >= 2 fitted recordings and one shift per recording and segment; "
+            f"got {len(rows)} rows, {len(spans)} segment(s) and shifts {shifts.shape}."
+        )
+    n_components = sources.shape[1]
+    block = sources.shape[2:]
+
+    within = np.zeros((n_components, n_components))
+    mean_sum = np.zeros(n_components)
+    for r in rows:
+        y = np.asarray(sources[r], dtype=np.float64).reshape(n_components, -1)
+        mean = y.mean(axis=1)
+        y = y - mean[:, None]
+        within += y @ y.T
+        mean_sum += mean
+
+    isc = np.empty((len(shifts), n_components))
+    rotations = np.empty((len(shifts), n_components, n_components))
+    acc = np.empty((n_components, *block))
+    for i, row_shifts in enumerate(per_span):
+        acc[...] = 0.0
+        # Rolled uncentred, in the sources' own dtype: a roll keeps each mean, so
+        # the sum is centred once, by the sum of the means.
+        for r, span_shifts in zip(rows, row_shifts, strict=True):
+            for (start, stop), shift in zip(spans, span_shifts, strict=True):
+                _rolled_sum_into(
+                    acc[..., start:stop], sources[r][..., start:stop], int(shift)
+                )
+        flat = acc.reshape(n_components, -1) - mean_sum[:, None]
+        between = (flat @ flat.T - within) / (len(rows) - 1)
+        values, vectors = np.linalg.eigh((between + between.T) / 2.0)
+        order = np.argsort(values)[::-1]
+        isc[i], rotations[i] = values[order], vectors[:, order]
+    return ShiftNull(shifts=shifts, isc=isc, rotations=rotations)
+
+
+def shift_null_signs(
+    null: ShiftNull,
+    patterns: np.ndarray,
+    electrode_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """The sign the fit's own rule gives every null component → ``(N, K)``.
+
+    A rotation of the filters rotates their shared forward patterns the same way
+    (``A' = Qᵀ A``), so each null component's shared pattern is read off the fit's.
+    With *electrode_mask* it is made positive on average over the mask
+    (:func:`anchor_component_signs`); without, its largest-magnitude entry is made
+    positive, as an unanchored fit is.
+
+    :param patterns: ``(K, D)`` the fit's shared patterns, oriented as its filters.
+    :param electrode_mask: Boolean ``(D,)`` anchor, or ``None``.
+    """
+    null_patterns = np.einsum("nkj,kd->njd", null.rotations, patterns)
+    if electrode_mask is None:
+        peak_at = np.abs(null_patterns).argmax(axis=-1)
+        reading = np.take_along_axis(null_patterns, peak_at[..., None], -1)[..., 0]
+    else:
+        mask = np.asarray(electrode_mask, dtype=bool)
+        if mask.shape != (patterns.shape[1],) or not mask.any():
+            raise ValueError(
+                f"electrode_mask must be ({patterns.shape[1]},) and select a channel."
+            )
+        reading = null_patterns[..., mask].mean(axis=-1)
+    return np.where(reading < 0.0, -1.0, 1.0)
+
+
+def phase_coherence(shifts: np.ndarray, period: float) -> np.ndarray:
+    """``|mean_k exp(2πi · shift_k / period)|`` per surrogate → ``(N,)``.
+
+    1 when every recording is shifted by the same phase of a periodic stimulus
+    (the shift realigns them), near ``1/√S`` when the phases are spread.
+    """
+    phases = 2.0 * np.pi * np.asarray(shifts, dtype=float) / float(period)
+    return np.abs(np.exp(1j * phases).mean(axis=-1))
+
+
+def shift_null_table(
+    observed: Mapping[str, np.ndarray],
+    null: Mapping[str, np.ndarray],
+    *,
+    component_prefix: str = "CC",
+) -> pd.DataFrame:
+    """Every metric of every component against its shift null, plus the best one.
+
+    The ``best`` row compares the largest value over the components with the
+    largest of each surrogate, so it pays for picking a component after the fact.
+    ``p`` is one-sided, ``(1 + #{null >= observed}) / (1 + N)``; ``z`` is
+    ``(observed - null mean) / null SD``.
+
+    :param observed: Metric → ``(K,)`` the fit's value per component.
+    :param null: Metric → ``(N, K)`` the shifted fits' values, rank-matched.
+    :return: One row per (metric, component), components then ``best``.
+    """
+    records = []
+    for metric, values in observed.items():
+        obs = np.asarray(values, dtype=float)
+        dist = np.asarray(null[metric], dtype=float)
+        if dist.ndim != 2 or dist.shape[1] != obs.size:
+            raise ValueError(
+                f"{metric}: null {dist.shape} does not match {obs.size} components."
+            )
+        columns = [
+            (f"{component_prefix} {k + 1}", obs[k], dist[:, k]) for k in range(obs.size)
+        ]
+        columns.append(("best", np.nanmax(obs), np.nanmax(dist, axis=1)))
+        for component, value, sample in columns:
+            sample = sample[np.isfinite(sample)]
+            sd = sample.std(ddof=1) if sample.size > 1 else np.nan
+            records.append(
+                {
+                    "metric": metric,
+                    "component": component,
+                    "observed": value,
+                    "null_mean": sample.mean() if sample.size else np.nan,
+                    "null_sd": sd,
+                    "null_q95": np.quantile(sample, 0.95) if sample.size else np.nan,
+                    "z": (value - sample.mean()) / sd if sd and sd > 0 else np.nan,
+                    "p": (1 + int((sample >= value).sum())) / (1 + sample.size),
+                    "n_surrogates": int(sample.size),
+                }
+            )
+    return pd.DataFrame.from_records(records)

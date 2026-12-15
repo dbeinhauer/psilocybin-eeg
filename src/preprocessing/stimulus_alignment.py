@@ -259,22 +259,59 @@ def coarse_crop_to_stimulus_span(
         )
         return raw.copy()
 
+    return crop_around_span(
+        raw,
+        int(onsets[0]),
+        int(onsets[-1]),
+        trim_sec=trim_sec,
+        min_keep_sec=min_keep_sec,
+        what=f"{len(onsets)} '{stimulus_label}' onsets",
+        logger=log,
+    )
+
+
+def crop_around_span(
+    raw: mne.io.Raw,
+    first: int,
+    last: int,
+    trim_sec: float,
+    min_keep_sec: float,
+    what: str = "stimulus span",
+    logger=None,
+) -> mne.io.Raw:
+    """
+    Trim up to ``trim_sec`` from each end of a recording, never into a span's margin.
+
+    The rule behind :func:`coarse_crop_to_stimulus_span` (ASSR onsets) and the music
+    crop (:func:`~src.preprocessing.music_labels.locate_music`): the recording keeps
+    ``max(min_keep_sec, pre - trim_sec)`` before *first* and
+    ``max(min_keep_sec, post - trim_sec)`` after *last*, where ``pre`` / ``post`` are
+    its own lead-in / lead-out. A recording that holds less than ``min_keep_sec`` on a
+    side keeps all of it.
+
+    :param raw: Recording to crop (not modified in place).
+    :param first: Sample of the span's start.
+    :param last: Sample of the span's end.
+    :param trim_sec: Maximum amount removed from each end of the recording.
+    :param min_keep_sec: Minimum data kept before *first* and after *last*.
+    :param what: What the span is, for the log.
+    :param logger: Optional logger instance. Falls back to module-level logger.
+    :return: Cropped copy of ``raw``.
+    """
+    log = logger or _logger
     sfreq = raw.info["sfreq"]
     trim = int(round(trim_sec * sfreq))
     min_keep = int(round(min_keep_sec * sfreq))
     last_sample = raw.n_times - 1
 
-    first, last = int(onsets[0]), int(onsets[-1])
-    # Remove up to `trim` from each end, always keeping >= min_keep around the
-    # first/last onset.
     start = min(trim, max(0, first - min_keep))
     removed_end = min(trim, max(0, (last_sample - last) - min_keep))
     end = last_sample - removed_end
     log.info(
-        f"Coarse stimulus crop: removed {start / sfreq:.2f}s from start / "
+        f"Coarse crop: removed {start / sfreq:.2f}s from start / "
         f"{removed_end / sfreq:.2f}s from end (keeping {(first - start) / sfreq:.2f}s "
-        f"before first and {(end - last) / sfreq:.2f}s after last of {len(onsets)} "
-        f"'{stimulus_label}' onsets); kept samples [{start}, {end}]."
+        f"before and {(end - last) / sfreq:.2f}s after {what}); kept samples "
+        f"[{start}, {end}]."
     )
     return raw.copy().crop(tmin=start / sfreq, tmax=end / sfreq, include_tmax=True)
 

@@ -606,6 +606,25 @@ class TestPoolConditionSubjects:
             "Psilocybin",
         ]
 
+    def test_an_unpaired_condition_keeps_every_participant(
+        self, shared_base_tracks, participants
+    ):
+        pooled = pool_condition_subjects(
+            shared_base_tracks, participants, unpaired=[PLACEBO]
+        )
+        # Placebo keeps 001, which has no Psilocybin recording; Psilocybin the pairs.
+        assert pooled.participants == ("001", "002", "003", "002", "003")
+        np.testing.assert_array_equal(
+            pooled.condition_subjects(pooled.data.data, PLACEBO),
+            shared_base_tracks[PLACEBO].data,
+        )
+        assert pooled.n_pairs == 2
+        assert pooled.paired_rows.tolist() == [1, 2, 3, 4]
+
+    def test_a_matched_pooling_pairs_every_row(self, shared_base_tracks, participants):
+        pooled = pool_condition_subjects(shared_base_tracks, participants)
+        assert pooled.paired_rows.tolist() == list(range(pooled.n_subjects))
+
     def test_inputs_are_not_mutated(self, shared_base_tracks, participants):
         before = {c: ad.data.copy() for c, ad in shared_base_tracks.items()}
         pool_condition_subjects(shared_base_tracks, participants)
