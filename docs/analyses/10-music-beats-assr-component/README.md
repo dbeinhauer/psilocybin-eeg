@@ -152,9 +152,12 @@ The question is whether Placebo and Psilocybin differ, not whether either is loc
 On a paired cohort with both conditions (`--no_swap_null` skips it), stage 09's
 relabelling applies: if the drug changes nothing, a participant's two recordings are
 exchangeable, so every pattern of swapped participants is an equally likely labelling.
-The condition metrics are recomputed under all `2^P` patterns (exact up to 17
-participants; `--n_swaps N` draws N instead). The observed labelling is one of them,
-so `p ≥ 1 / 2^P`.
+The condition metrics are recomputed under `--n_swaps` (default 10,000) random
+patterns, or under all `2^P` when there are no more than that (CLASSIC's ≤ 13 paired
+participants are exact; `--n_swaps 0` enumerates all up to 17). The observed
+labelling is row 0, so `p ≥ 1 / M` with M the relabellings; 10,000 resolve p to 1e-4
+at a tenth of the cost of the exact 2^17 (~1.5 vs ~20 min per component on
+PSYTRANCE).
 
 | Metric | Read |
 |---|---|
@@ -163,10 +166,10 @@ so `p ≥ 1 / 2^P`.
 | `isc_difference` | Placebo's CorrCA ISC minus Psilocybin's, two-sided |
 
 - The contrast energy is unsigned, so it asks whether the conditions differ in either
-  direction. Swapping everyone gives the same energy, so every value appears twice
-  and the smallest p is `2 / 2^P`.
+  direction. Swapping everyone gives the same energy, so in the exact null every
+  value appears twice and the smallest p is `2 / 2^P`.
 - The differences are signed, and swapping everyone negates them, so their null is
-  symmetric around 0. A signed difference with no expected direction is read
+  symmetric around 0 (exactly in the exact null, nearly in a sampled one). A signed difference with no expected direction is read
   two-sided: `p = mean(|null| ≥ |observed|)`.
 - The filter is fixed and the timeline shared, so a relabelling moves each
   participant's maps and recordings between the groups and changes nothing else. The

@@ -27,7 +27,7 @@ its every frequency and frame) gets a pointwise band from the same shifts.
 **Is the difference the drug's?** The shift null tests locking, not the condition. The
 condition-swap null of stage 09 does: under no condition effect a participant's two
 recordings are exchangeable, so every pattern of swapped participants is an equally
-likely relabelling (:meth:`MetricContext.swap_null`; all ``2^P`` by default).
+likely relabelling (:meth:`MetricContext.swap_null`; :func:`swap_flips` draws them).
 
 Shapes: projected sources are ``(P, K, F, T)`` (recordings, components, frequencies,
 times), onset maps ``(P, K, F, W)`` with ``W = pre + post`` epoch samples.
@@ -908,8 +908,12 @@ class MetricContext:
 # The condition-swap null (stage 09's relabelling)
 # ---------------------------------------------------------------------------
 
-#: Up to this many participants the swap null enumerates all ``2^P`` relabellings
-#: (2^17 = 131,072); above it, or with an explicit count, it samples.
+#: Relabellings the swap null draws by default. A cohort with no more than this many
+#: (``2^P <= N``; P <= 13) is enumerated exactly instead. 10,000 resolve p to 1e-4 at a
+#: tenth of the cost of all 2^17 (the whole-recording maps dominate: ~1.5 vs ~20 min
+#: per component on PSYTRANCE).
+DEFAULT_N_SWAPS = 10_000
+#: The largest cohort ``n_swaps=None`` enumerates (2^17 = 131,072 relabellings).
 MAX_EXACT_SWAP_PARTICIPANTS = 17
 #: Relabellings handled at once by :func:`swap_map_null` (bounds its memory).
 _SWAP_BLOCK = 256
@@ -919,15 +923,17 @@ SWAP_TWO_SIDED = ("onset_snr_difference", "whole_snr_difference", "isc_differenc
 
 def swap_flips(
     n_participants: int,
-    n_swaps: int | None = None,
+    n_swaps: int | None = DEFAULT_N_SWAPS,
     rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray, bool]:
     """``(flips, exact)``: ``(M, P)`` boolean relabellings, row 0 the observed one.
 
-    ``n_swaps=None`` enumerates all ``2^P`` when ``P <=``
-    :data:`MAX_EXACT_SWAP_PARTICIPANTS`, otherwise draws ``2^17`` at random.
+    All ``2^P`` when that is no more than *n_swaps*, otherwise *n_swaps* drawn at
+    random. ``n_swaps=None`` enumerates all ``2^P`` up to
+    :data:`MAX_EXACT_SWAP_PARTICIPANTS`, and draws ``2^17`` above it.
     """
-    if n_swaps is None and n_participants <= MAX_EXACT_SWAP_PARTICIPANTS:
+    limit = 2**MAX_EXACT_SWAP_PARTICIPANTS if n_swaps is None else n_swaps
+    if 2**n_participants <= limit:
         return cc.swap_patterns(n_participants), True
     n = 2**MAX_EXACT_SWAP_PARTICIPANTS if n_swaps is None else n_swaps
     return cc.swap_patterns(n_participants, n, rng), False

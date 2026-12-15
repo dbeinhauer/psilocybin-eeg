@@ -29,8 +29,8 @@ stage-06b CorrCA store fitted on the ASSR (chosen by ``--runs``, ``--n_pca``,
 5. The condition-swap null (stage 09; paired cohort with both conditions,
    ``--no_swap_null`` skips): under no condition effect a participant's Placebo and
    Psilocybin recordings are exchangeable, so the condition metrics are recomputed
-   under every pattern of swapped participants (all ``2^P`` up to 17 participants,
-   else ``--n_swaps`` drawn): the Placebo − Psilocybin TF energies (one-sided, as the
+   under ``--n_swaps`` (default 10,000) random patterns of swapped participants, or
+   all ``2^P`` when there are no more than that (``--n_swaps 0``: all up to 17): the Placebo − Psilocybin TF energies (one-sided, as the
    shift null reads them) and the differences of the conditions' SNR energies and
    ISCs (two-sided). The observed labelling is one of the relabellings.
 6. The ISC over time, as CorrCA measures it: in each sliding window (``--isc_window_s``,
@@ -325,10 +325,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     null.add_argument(
         "--n_swaps",
         type=int,
-        default=None,
+        default=mb.DEFAULT_N_SWAPS,
         metavar="N",
-        help="Draw N relabellings for the swap null; default all 2^P up to "
-        f"{mb.MAX_EXACT_SWAP_PARTICIPANTS} participants.",
+        help="Relabellings drawn for the swap null; all 2^P when 2^P <= N. 0: all "
+        f"2^P up to {mb.MAX_EXACT_SWAP_PARTICIPANTS} participants.",
     )
     null.add_argument("--swap_seed", type=int, default=0)
     null.add_argument("--isc_window_s", type=float, default=10.0)
@@ -616,7 +616,7 @@ def run_music(
         start = time.perf_counter()
         flips, swap_exact = mb.swap_flips(
             len(participants[conditions[0]]),
-            args.n_swaps,
+            args.n_swaps or None,
             np.random.default_rng(args.swap_seed),
         )
         swap = context.swap_null(flips, maps)

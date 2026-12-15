@@ -408,6 +408,13 @@ class TestSwapNull:
         table = mb.swap_null_table(null, exact=True)
         assert (table["p"] >= 1 / 16).all() and (table["p"] <= 1).all()
 
+    def test_swap_flips_enumerates_when_cheaper_than_the_sample(self):
+        flips, exact = mb.swap_flips(13, 10_000)
+        assert exact and flips.shape == (2**13, 13)
+        flips, exact = mb.swap_flips(14, 10_000, np.random.default_rng(0))
+        assert not exact and flips.shape == (10_000, 14) and not flips[0].any()
+        assert mb.swap_flips(14, None)[1]
+
     def test_unpaired_context_refuses(self):
         rng = np.random.default_rng(6)
         sources = {c: rng.normal(size=(4, 1, 3, 600)) for c in ("A", "B")}

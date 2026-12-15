@@ -1,7 +1,7 @@
 #!/bin/bash
 #PBS -N PSILO_MUSIC_BEATS_ASSR_COMPONENT_10
-#PBS -l walltime=6:00:00
-#PBS -l select=1:ncpus=2:mem=32gb:scratch_local=10gb
+#PBS -l walltime=2:00:00
+#PBS -l select=1:ncpus=1:mem=32gb:scratch_local=10gb
 #PBS -m ae
 #PBS -j oe
 
@@ -14,8 +14,8 @@
 #   qsub run_music_beats_assr_component.pbs
 #       CC 1 of the tracks run at N_PCA=5, both pieces, both conditions (paired),
 #       PSYTRANCE kicks and CLASSIC beats
-#   qsub -v RUNS="placebo_fit_all separate",N_PCA=3 -l walltime=8:00:00 run_music_beats_assr_component.pbs
-#       several stores (about 1.5-2 h per store for both pieces)
+#   qsub -v RUNS="placebo_fit_all separate",N_PCA=3 -l walltime=4:00:00 run_music_beats_assr_component.pbs
+#       several stores (about 1-1.5 h per store for both pieces)
 #   qsub -v MUSIC=PSYTRANCE,EVENTS=bass run_music_beats_assr_component.pbs
 #       the off-beat bass notes instead of the kicks
 #   qsub -v CONDITIONS=Placebo,COHORT=all run_music_beats_assr_component.pbs
@@ -42,7 +42,8 @@
 #                          -0.05:-0.02, CLASSIC -0.25:-0.05
 #   SHIFT_NULL  [200]      surrogates of the fixed-filter time-shift null; 0 skips
 #   SWAP_NULL   [1]        0: skip the condition-swap null (paired runs only)
-#   N_SWAPS     []         empty = all 2^P relabellings (P <= 17); or N drawn
+#   N_SWAPS     [10000]    relabellings drawn (all 2^P when 2^P <= N, so CLASSIC
+#                          is exact); 0 = all 2^P (P <= 17, ~20 min/component more)
 # END USAGE
 #
 # WHAT IT DOES
@@ -80,12 +81,12 @@
 #   Every music recording is read once at every bin (~5 GB float32 each, five
 #   bins at a time, ~30-60 s of I/O). The projected component (~0.4 GB per
 #   condition and component) and one recording's trials are held at once, well
-#   below mem=32gb. numpy z-scoring is single-threaded; projections and
-#   covariances use BLAS (2 threads). The shift null rebuilds every recording's
-#   onset map per surrogate (~2-4 s per surrogate and piece): ~10-15 min per
-#   piece at SHIFT_NULL=200. The exact swap null is dominated by the whole-recording
-#   maps: ~20 min per component for PSYTRANCE (2^17 relabellings), ~1 min for
-#   CLASSIC (2^13).
+#   below mem=32gb. The job is I/O-bound (~260 GB read for a paired run of both
+#   pieces), so one CPU: the BLAS parts (projection, swap-null products) are a
+#   small share. The shift null rebuilds every recording's onset map per
+#   surrogate (~2-4 s per surrogate and piece): ~10-15 min per piece at
+#   SHIFT_NULL=200. The swap null at N_SWAPS=10000: ~1.5 min per component for
+#   PSYTRANCE (exact 2^17: ~20 min), ~1 min for CLASSIC (exact 2^13).
 # ===========================================================================
 
 # --help: print the USAGE block above and exit, without submitting or running
@@ -111,7 +112,7 @@ DATADIR="/storage/$SERVER_LOCATION/home/$USER/$PROJECT_NAME"
 SIF_IMAGE="/storage/$SERVER_LOCATION/home/$USER/singularity-images/psilo_music_new.sif"
 
 export TMPDIR=$SCRATCHDIR
-export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 test -n "$SCRATCHDIR" || {
   echo >&2 "SCRATCHDIR is not set!"
@@ -154,7 +155,7 @@ EXTRA=()
 [[ -n "${PRE:-}" ]] && EXTRA+=(--pre_s "$PRE")
 [[ -n "${POST:-}" ]] && EXTRA+=(--post_s "$POST")
 [[ "${SWAP_NULL:-1}" == "0" ]] && EXTRA+=(--no_swap_null)
-[[ -n "${N_SWAPS:-}" ]] && EXTRA+=(--n_swaps "$N_SWAPS")
+EXTRA+=(--n_swaps "${N_SWAPS:-10000}")
 
 echo "=== music beats x ASSR component: ${RUNS} at $(date) ==="
 python /mnt/scripts/run_music_beats_assr_component.py \

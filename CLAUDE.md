@@ -49,7 +49,7 @@ annotated music events (PSYTRANCE kicks, CLASSIC beats; epoch and baseline defau
 piece in `EPOCH_DEFAULTS`): event-locked baseline-normalised TF maps; onset and
 whole-recording TF energies (SNR per condition and pooled, Pl − Ps) and the CorrCA ISC,
 each against a fixed-filter time-shift null (every recording circularly shifted); on a
-paired run, stage 09's condition-swap null (all 2^P relabellings) for the Pl − Ps
+paired run, stage 09's condition-swap null (10,000 relabellings, all 2^P when fewer) for the Pl − Ps
 energies and the conditions' SNR and ISC differences; the CorrCA ISC over time (sliding
 windows) with the shift null's band; and the forward pattern on the music data beside the ASSR
 filter and pattern. Placebo-only (`--conditions Placebo --cohort all`) and paired
