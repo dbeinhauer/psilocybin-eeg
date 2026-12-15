@@ -252,6 +252,11 @@ the only cluster target. Each template runs its script inside a container via a 
 inner script. When adding one, copy an existing template's resource shape rather than inventing
 a new one, and keep the job in the stage directory matching its script.
 
+Submit jobs **from the repo root**, giving the template's path relative to it
+(`qsub -v ... jobs/metacentrum/10-music-beats-assr-component/run_music_beats_assr_component.pbs`).
+Write every `qsub` command you give the user in that form, never with a `cd` into the
+job directory.
+
 ## Adding a New Analysis
 
 1. `notebooks/NN-<name>/` — parameter exploration only
