@@ -53,7 +53,18 @@ paired run, stage 09's condition-swap null (10,000 relabellings, all 2^P when fe
 energies and the conditions' SNR and ISC differences; the CorrCA ISC over time (sliding
 windows) with the shift null's band; and the forward pattern on the music data beside the ASSR
 filter and pattern. Placebo-only (`--conditions Placebo --cohort all`) and paired
-Placebo-Psilocybin runs.
+Placebo-Psilocybin runs. Stage 11 (`11-music-beats-corrca`,
+`scripts/run_music_beats_corrca.py`, `src/analysis/music_beats_corrca.py`) fits CorrCA
+on the music itself (06b's joins: `separate`, `tracks`, `placebo_fit`,
+`placebo_fit_all`, `psilocybin_fit`), streamed a few bins at a time through
+`corrca.jackknife_statistics` (the store is too large to hold), with 06b's
+leave-one-participant-out influence from the same pass. It stores the fit
+(`__fit.npz`, read back unless `--force_fit`), with `--store_components` also in the
+06b component store (`data/processed/psilo_music/iva_results/`, 06b's variant names),
+and reads the components with stage 10's read-out. Because the fit is in-sample, its
+time-shift null refits CorrCA on every surrogate (`corrca.shift_null_fits`) and reads
+the surrogate fit on the shifted data.
+The condition-swap null runs only for `separate`, the one fit blind to the labels.
 
 ## Environment
 
@@ -110,12 +121,12 @@ practice, by three CLI scripts too).
 - **`preprocessing/`** — `channel_prep` → `filtering` → `ica` → `time_alignment` for
   `psilo_music`; `stimulus_alignment` and `marker_shift` carry the ASSR path.
   `pipeline.py` orchestrates. Uses MNE `Raw`/`Epochs`.
-- **`analysis/`** — 16 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
+- **`analysis/`** — 17 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
   z-scoring + IVA polarity), `corrca.py` (Correlated Component Analysis, stage 06b),
   `wavelet_jica.py`, `iva_quality.py`,
   `iva_condition_comparison.py`, `condition_tracks.py`, `assr_trials.py`,
   `assr_variants.py`, `component_combination.py` and `pick_comparison.py` (stage 09),
-  `music_beats_assr_component.py` (stage 10),
+  `music_beats_assr_component.py` (stage 10), `music_beats_corrca.py` (stage 11),
   `pca_polarity.py`, `data_representations.py` (`AnalysisData`), `summary.py`
   (`EEGSummarizedAnalyzer`). Input shape convention:
   `(n_subjects, n_channels, n_timepoints)`; wavelet tensors are
@@ -167,7 +178,7 @@ check the data before pruning one.
 ### Notebooks
 
 `notebooks/NN-<kebab-case-name>/`, stages `00-preprocessing` through
-`10-music-beats-assr-component`. Imports go in the first cell with `# noqa: E402` after the
+`11-music-beats-corrca`. Imports go in the first cell with `# noqa: E402` after the
 `sys.path.insert` block.
 
 **A notebook is for parameter selection**, not for holding workflow logic: config, the
@@ -227,7 +238,7 @@ but the order never changes. Band files are prefixed with the band name.
 
 ## HPC
 
-PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (68 of them), which is
+PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (73 of them), which is
 the only cluster target. Each template runs its script inside a container via a heredoc'd
 inner script. When adding one, copy an existing template's resource shape rather than inventing
 a new one, and keep the job in the stage directory matching its script.

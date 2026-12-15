@@ -169,12 +169,39 @@ class ComponentProjection:
         frequency, summed over recordings and times (divide by :attr:`n_samples`).
     :ivar n_samples: Samples summed into each frequency's covariance.
     :ivar participants: Participant per row of :attr:`sources`.
+    :ivar recording_covariances: ``(P, C, C)`` each recording's channel covariance,
+        summed over every frequency and time.
     """
 
     sources: np.ndarray
     covariances: np.ndarray
     n_samples: int
     participants: list[str]
+    recording_covariances: np.ndarray
+
+
+def zscored_block(
+    array: np.ndarray,
+    lo: int,
+    hi: int,
+    keep: int,
+    channel_index: np.ndarray | None = None,
+    log_power: bool = False,
+) -> np.ndarray:
+    """Bins ``lo:hi`` of one ``(C, F, T)`` recording, its first *keep* frames,
+    z-scored along time per (channel, frequency) → ``(C, hi - lo, keep)`` float32.
+
+    The input a stage-06b fit is handed (``log10`` first with *log_power*), read on
+    the channels of *channel_index* (``None``: every channel, in order).
+    """
+    block = np.asarray(array[:, lo:hi, :keep], dtype=np.float64)
+    if channel_index is not None:
+        block = block[channel_index]
+    if log_power:
+        block = log10_power(block)
+    mean = block.mean(axis=-1, keepdims=True)
+    std = block.std(axis=-1, keepdims=True)
+    return ((block - mean) / np.where(std == 0, 1.0, std)).astype(STORE_DTYPE)
 
 
 def project_components(
@@ -219,6 +246,7 @@ def project_components(
         (len(participants), filters.shape[0], n_freqs, keep), STORE_DTYPE
     )
     covariances = np.zeros((n_freqs, n_channels, n_channels))
+    recording_covariances = np.zeros((len(participants), n_channels, n_channels))
     weights = filters.astype(STORE_DTYPE)
     started = time.time()
     for row, participant in enumerate(participants):
@@ -230,18 +258,13 @@ def project_components(
             )
         for lo in range(0, n_freqs, freq_chunk):
             hi = min(lo + freq_chunk, n_freqs)
-            block = np.asarray(array[:, lo:hi, :keep], dtype=np.float64)
-            if channel_index is not None:
-                block = block[channel_index]
-            if log_power:
-                block = log10_power(block)
-            mean = block.mean(axis=-1, keepdims=True)
-            std = block.std(axis=-1, keepdims=True)
-            block = ((block - mean) / np.where(std == 0, 1.0, std)).astype(STORE_DTYPE)
+            block = zscored_block(array, lo, hi, keep, channel_index, log_power)
             sources[row, :, lo:hi] = np.tensordot(weights, block, axes=(1, 0))
             for j in range(hi - lo):
                 chan = block[:, j, :]
-                covariances[lo + j] += (chan @ chan.T).astype(np.float64)
+                cov = (chan @ chan.T).astype(np.float64)
+                covariances[lo + j] += cov
+                recording_covariances[row] += cov
         _logger.info(
             f"  {participant} ({row + 1}/{len(participants)}, "
             f"{time.time() - started:.0f}s)"
@@ -251,6 +274,7 @@ def project_components(
         covariances=covariances,
         n_samples=len(participants) * keep,
         participants=participants,
+        recording_covariances=recording_covariances,
     )
 
 

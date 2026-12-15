@@ -438,7 +438,20 @@ def anchor_component_signs(
     :raises ValueError: If the mask does not match the channel axis or selects no
         channel.
     """
-    patterns = decomposition.model.patterns
+    flip, strength = pattern_anchor_signs(decomposition.model.patterns, electrode_mask)
+    return decomposition.oriented(flip), flip, strength
+
+
+def pattern_anchor_signs(
+    patterns: np.ndarray, electrode_mask: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The signs :func:`anchor_component_signs` applies, read off ``(K, C)`` shared
+    patterns → ``(flip, strength)``, each ``(K,)``.
+
+    :raises ValueError: If the mask does not match the channel axis or selects no
+        channel.
+    """
+    patterns = np.asarray(patterns, dtype=float)
     mask = np.asarray(electrode_mask, dtype=bool)
     if mask.shape != (patterns.shape[1],) or not mask.any():
         raise ValueError(
@@ -450,7 +463,7 @@ def anchor_component_signs(
     strength = np.divide(np.abs(inside), rms, out=np.zeros_like(inside), where=rms > 0)
     # A zero mean keeps +1 rather than inventing a sign; the zero strength marks it.
     flip = np.where(inside < 0.0, -1.0, 1.0)
-    return decomposition.oriented(flip), flip, strength
+    return flip, strength
 
 
 def matched_component_correlation(a: np.ndarray, b: np.ndarray) -> np.ndarray:

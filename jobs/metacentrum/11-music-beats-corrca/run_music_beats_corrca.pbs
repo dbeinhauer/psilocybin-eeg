@@ -1,0 +1,198 @@
+#!/bin/bash
+#PBS -N PSILO_MUSIC_BEATS_CORRCA_11
+#PBS -l walltime=8:00:00
+#PBS -l select=1:ncpus=4:mem=64gb:scratch_local=10gb
+#PBS -m ae
+#PBS -j oe
+
+# ===========================================================================
+# run_music_beats_corrca.pbs
+#   CorrCA fitted on the music, read around the music events. Stage 11
+#
+# USAGE   (bash run_music_beats_corrca.pbs --help prints this block)
+#   qsub run_music_beats_corrca.pbs
+#       the subject-axis join (separate) at N_PCA=5, both pieces, both
+#       conditions (paired): fit, influence, refit shift null, swap null
+#   qsub -v FITS="tracks placebo_fit" -l walltime=16:00:00 run_music_beats_corrca.pbs
+#       several fits, one after another (each ~4-8 h for both pieces)
+#   qsub -v FITS=placebo_fit_all,CONDITIONS=Placebo,COHORT=all run_music_beats_corrca.pbs
+#       the Placebo-only variant: fitted and read on every Placebo recording
+#   qsub -v MUSIC=CLASSIC,BASELINE=-0.25:-0.1 run_music_beats_corrca.pbs
+#       another baseline: the stored fit is read back, only the read-out reruns
+#   qsub -v MUSIC=PSYTRANCE,EVENTS=bass run_music_beats_corrca.pbs
+#       the off-beat bass notes instead of the kicks
+#
+# PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
+#   FITS        [separate] any of: separate (subject-axis join), tracks
+#                          (time-axis join), placebo_fit / psilocybin_fit (the
+#                          paired recordings of one condition), placebo_fit_all
+#                          (every Placebo recording)
+#   N_PCA       [5]        components (= R_w subspace dimension)
+#   GAMMA       [0]        R_w shrinkage
+#   LOG_POWER   [0]        1: fit on log10 power (the '_log' variant)
+#   FORCE_FIT   [0]        1: refit even when a matching __fit.npz exists
+#   INFLUENCE   [1]        0: skip the leave-one-participant-out influence
+#   STORE       [1]        0: do not write the stage-06b component store
+#                          (data/processed/psilo_music/iva_results/, ~2-4 GB per
+#                          fit and piece)
+#   COMPONENTS  []         1-based components read; empty = the first 5
+#   MUSIC       [CLASSIC PSYTRANCE]
+#   CONDITIONS  [Placebo Psilocybin]   conditions read (the fit reads its own)
+#   COHORT      [paired]   paired: participants with both conditions; all
+#   EVENTS      []         empty = kick for PSYTRANCE, beat for CLASSIC; or any of
+#                          kick bass beat section
+#   PRE / POST  []         epoch seconds before / after each event; empty = per
+#                          piece: PSYTRANCE 0.05 / 0.15, CLASSIC 0.25 / 0.53
+#   BASELINE    []         'lo:hi' seconds; empty = per piece: PSYTRANCE
+#                          -0.05:-0.02, CLASSIC -0.25:-0.05
+#   SHIFT_NULL  [200]      surrogates of the refit time-shift null; 0 skips
+#   SWAP_NULL   [1]        0: skip the condition-swap null (separate fit only)
+#   N_SWAPS     [10000]    relabellings drawn (all 2^P when 2^P <= N)
+# END USAGE
+#
+# WHAT IT DOES
+#
+# scripts/run_music_beats_corrca.py, for each fit in FITS and each piece:
+#   1. streams the fit's recordings once, a few frequency bins at a time:
+#      wavelet power z-scored along time per (channel, frequency), the CorrCA
+#      covariances and every leave-one-participant-out refit accumulated; fits
+#      CorrCA, anchors each component's sign on the ASSR electrodes, writes
+#      __fit.npz (read back by a later run on the same recordings);
+#   2. projects every recording read through the filters (a second pass) and,
+#      as 06b does, stores the components (TF maps, per-row patterns, filters,
+#      ISC) in the stage-06b component store;
+#   3. the stage-10 read-out: event-locked TF maps, onset and whole-recording TF
+#      energies (SNR per condition and pooled, Placebo - Psilocybin), the CorrCA
+#      ISC over the whole map, per frequency and in sliding windows;
+#   4. the refit time-shift null: CorrCA refitted on every recording circularly
+#      shifted by its own lag (exact in the fit's component space), every metric
+#      of the surrogate fit read on the shifted data;
+#   5. for the separate fit only (blind to the labels), the condition-swap null.
+#
+# Needs the music wavelet store and the music events
+# (scripts/run_time_alignment.py).
+#
+# OUTPUT
+#   data/processed/psilo_music/iva_results/<JoinedSeparate|JoinedTracks>/corrca_channel_<join>__<Music>__broadband__pca<N>.npz
+#   results/psilo_music/music_beats_corrca__<variant>__broadband__pca<N>__<Music>__fit.npz, __fit_influence.csv
+#   results/psilo_music/music_beats_corrca__<variant>__broadband__pca<N>__<Music>__<view>__<events>__<epoch>__*.{csv,npz}
+#   plots/11-music-beats-corrca/<FitLabel>_<Music>/broadband/<variant>/pca_<N>/
+#       shared_spatial_topomap_{pattern,filter}.png, influence/
+#       <view>/ condition_mean_topomaps.png, condition_isc.png, frequency_isc.png,
+#               isc_time.png, condition_mean_tf_maps_whole.png, topomaps_CC<k>.png
+#       <view>/<events>/<epoch>/ condition_mean_tf_maps_onset.png,
+#               shift_null_{isc,contrast,snr}.png, swap_null.png
+#
+# RESOURCES
+#   Every recording is read twice (fit, projection): ~290 GB for a paired
+#   PSYTRANCE join, ~150 GB for CLASSIC, so the job is mostly I/O-bound. The
+#   fit holds every fitted recording for two bins at a time (~6 GB for 30
+#   PSYTRANCE recordings); its covariance products use the 4 CPUs. The
+#   projected sources (~4 GB for 30 recordings x 5 components) are held with
+#   one rotated copy per surrogate, well under mem=64gb. The refit shift null
+#   rebuilds every recording's onset map for every component per surrogate
+#   (roughly 10-20 s per surrogate and piece): ~1 h per piece at SHIFT_NULL=200.
+#   A run whose fit is stored skips the fit pass (and rewrites no component
+#   store that exists). Writing a store builds one more copy of the sources. These are estimates from a
+#   small run; check the first job's log before sizing the next.
+# ===========================================================================
+
+# --help: print the USAGE block above and exit, without submitting or running
+# anything (bash <this job>.pbs --help).
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    sed -n '/^# USAGE/,/^# END USAGE/{/^# END USAGE/d;s/^# \{0,1\}//;p}' "$0"
+    exit 0
+fi
+
+set -e
+
+cleanup() {
+  echo "Running clean_scratch at $(date)"
+  clean_scratch
+}
+trap cleanup EXIT
+
+echo "Task started at $(date)"
+
+PROJECT_NAME="psilocybin-eeg"
+SERVER_LOCATION="praha1"
+DATADIR="/storage/$SERVER_LOCATION/home/$USER/$PROJECT_NAME"
+SIF_IMAGE="/storage/$SERVER_LOCATION/home/$USER/singularity-images/psilo_music_new.sif"
+
+export TMPDIR=$SCRATCHDIR
+# The fit's covariance products are BLAS-bound: one thread per requested CPU.
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4
+
+test -n "$SCRATCHDIR" || {
+  echo >&2 "SCRATCHDIR is not set!"
+  exit 1
+}
+
+cd "$DATADIR" || {
+  echo >&2 "Failed to enter DATADIR"
+  exit 1
+}
+
+cd "$SCRATCHDIR"
+
+FITS="${FITS:-separate}"
+N_PCA="${N_PCA:-5}"
+MUSIC="${MUSIC:-CLASSIC PSYTRANCE}"
+CONDITIONS="${CONDITIONS:-Placebo Psilocybin}"
+COHORT="${COHORT:-paired}"
+echo "fits: $FITS, PCA dimensions: $N_PCA, music: $MUSIC, conditions: $CONDITIONS ($COHORT), events: ${EVENTS:-default}"
+
+# The runner heredoc below is quoted, so these are read from the container
+# environment at run time rather than substituted here.
+for NAME in FITS N_PCA GAMMA LOG_POWER FORCE_FIT INFLUENCE STORE COMPONENTS MUSIC CONDITIONS COHORT EVENTS PRE POST BASELINE SHIFT_NULL SWAP_NULL N_SWAPS; do
+    export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
+done
+
+cat << 'EOF' > run_inside.sh
+#!/bin/bash
+set -e
+source /opt/myproject/.venv/bin/activate
+
+DATA_DIR="/mnt/data/processed"
+
+EXTRA=()
+[[ -n "${GAMMA:-}" ]] && EXTRA+=(--gamma "$GAMMA")
+[[ "${LOG_POWER:-0}" == "1" ]] && EXTRA+=(--log_power)
+[[ "${FORCE_FIT:-0}" == "1" ]] && EXTRA+=(--force_fit)
+[[ "${INFLUENCE:-1}" == "0" ]] && EXTRA+=(--skip_influence)
+[[ "${STORE:-1}" == "1" ]] && EXTRA+=(--store_components --store_dir "$DATA_DIR")
+[[ -n "${COMPONENTS:-}" ]] && EXTRA+=(--components $COMPONENTS)
+[[ -n "${EVENTS:-}" ]] && EXTRA+=(--event_kinds $EVENTS)
+[[ -n "${BASELINE:-}" ]] && EXTRA+=("--baseline=$BASELINE")
+[[ -n "${PRE:-}" ]] && EXTRA+=(--pre_s "$PRE")
+[[ -n "${POST:-}" ]] && EXTRA+=(--post_s "$POST")
+[[ "${SWAP_NULL:-1}" == "0" ]] && EXTRA+=(--no_swap_null)
+EXTRA+=(--n_swaps "${N_SWAPS:-10000}")
+
+echo "=== music beats CorrCA: ${FITS} at $(date) ==="
+python /mnt/scripts/run_music_beats_corrca.py \
+    --fits ${FITS} \
+    --n_pca "${N_PCA}" \
+    --music_type ${MUSIC} \
+    --conditions ${CONDITIONS} \
+    --cohort "${COHORT}" \
+    --shift_null "${SHIFT_NULL:-200}" \
+    "${EXTRA[@]}" \
+    --wavelet_data_dir "$DATA_DIR" \
+    --processed_dir "$DATA_DIR" \
+    --results_dir /mnt/results/psilo_music \
+    --save_dir /mnt/plots
+EOF
+
+chmod +x run_inside.sh
+
+echo "Running inside Singularity at $(date)"
+
+singularity exec --nv -B "$DATADIR":/mnt "$SIF_IMAGE" bash run_inside.sh || {
+    echo >&2 "Python script failed"
+    exit 1
+}
+
+echo "Task finished at $(date)"
+
+clean_scratch
