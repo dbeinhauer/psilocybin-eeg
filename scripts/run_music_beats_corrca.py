@@ -120,14 +120,17 @@ from scripts.run_music_beats_assr_component import (  # noqa: E402
     _event_kinds,
     _null_figures,
     add_comparison_arg,
+    add_pca_baseline_arg,
     add_reference_arg,
     analysis_views,
-    resolve_reference,
+    pca_baseline_path,
+    readout_args,
     epoch_marks,
     epoch_tag,
     map_unit,
     onset_window,
     view_token,
+    with_pca_baseline,
 )
 from src.analysis import assr_trials as at  # noqa: E402
 from src.analysis import music_beats_assr_component as mb  # noqa: E402
@@ -339,6 +342,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     output.add_argument("--results_dir", type=Path, default=None)
     output.add_argument("--skip_plots", action="store_true")
     output.add_argument("--skip_participant_plots", action="store_true")
+    add_pca_baseline_arg(output)
     output.add_argument("--log_level", default="INFO")
     add_iva_store_args(parser)
     return parser
@@ -348,7 +352,6 @@ def run(args: argparse.Namespace) -> None:
     """Every requested fit on every requested music type."""
     if args.components is not None and any(k < 1 for k in args.components):
         raise ValueError(f"--components are 1-based; got {args.components}.")
-    resolve_reference(args)
     for name in args.fits:
         for music in args.music_type:
             run_music(args, name, MusicTypeVariants(music))
@@ -647,6 +650,23 @@ def run_music(
         )
     comp_ranks = [k - 1 for k in components]
 
+    # The fit's own figures (shared filters and patterns, influence) first: they
+    # need nothing below, and a run that stops in a later view keeps them.
+    if not args.skip_plots:
+        fit_dir = ProjectPaths.analysis_plots_dir(
+            mc.STAGE,
+            f"{spec.label}_{music_type.value}",
+            spectrum=SPECTRUM,
+            analysis_type=variant,
+            n_pca=args.n_pca,
+            root=args.save_dir,
+        )
+        fit_dir.mkdir(parents=True, exist_ok=True)
+        info = _topo_info(channels, sfreq, CoordinateSystems(args.coordinate_system))
+        fit_tag = f"{variant} pca{args.n_pca} on {music_type.value}"
+        _draw_fit(model, influence, info, components, fit_tag, alignment_note, fit_dir)
+        _logger.info(f"fit figures in {fit_dir}")
+
     # ---- 2. projection of every loaded recording -----------------------------
     sources, rec_cov = {}, {}
     for c, ps in loaded.items():
@@ -730,23 +750,10 @@ def run_music(
         shifts=shifts,
         refits=refits,
     )
-    for (conditions, cohort), participants in zip(views, view_participants):
-        _read_view(args, music_type, conditions, cohort, participants, fitted_state)
-
-    if not args.skip_plots:
-        fit_dir = ProjectPaths.analysis_plots_dir(
-            mc.STAGE,
-            f"{spec.label}_{music_type.value}",
-            spectrum=SPECTRUM,
-            analysis_type=variant,
-            n_pca=args.n_pca,
-            root=args.save_dir,
-        )
-        fit_dir.mkdir(parents=True, exist_ok=True)
-        info = _topo_info(channels, sfreq, CoordinateSystems(args.coordinate_system))
-        fit_tag = f"{variant} pca{args.n_pca} on {music_type.value}"
-        _draw_fit(model, influence, info, components, fit_tag, alignment_note, fit_dir)
-        _logger.info(f"fit figures in {fit_dir}")
+    # Every read-out (epoch, reference) of every view, on the same fit and refits.
+    for sub in readout_args(args, music_type):
+        for (conditions, cohort), participants in zip(views, view_participants):
+            _read_view(sub, music_type, conditions, cohort, participants, fitted_state)
 
 
 @dataclass(frozen=True)
@@ -1114,6 +1121,7 @@ def _read_view(
         alignment_note,
         f"{spec.label}_{music_type.value}",
         epoch_dir,
+        pca_baseline_path(args, music_type, view, events_token, token),
     )
     if null is not None:
         for stem, family, columns, rows in _null_figures(conditions):
@@ -1485,8 +1493,10 @@ def _draw_epoch(
     alignment_note: str,
     dataset_label: str,
     epoch_dir: Path,
+    pca_baseline: Path | None = None,
 ) -> None:
-    """The event-locked maps, per condition and per participant."""
+    """The event-locked maps, per condition and per participant; the condition
+    means beside the stage-00 music PCA baseline when *pca_baseline* holds it."""
     trials_note = ", ".join(f"{c} {n} events" for c, n in n_trials.items())
     shared = {
         "label": f"{tag}\n{trials_note}",
@@ -1499,18 +1509,28 @@ def _draw_epoch(
         maps, participants, conditions
     )
     marks = epoch_marks(baseline)
-    plot_condition_mean_tf_maps(
+    onset, onset_index, onset_names = with_pca_baseline(
+        pca_baseline,
         stacked,
+        rows_participants,
+        rows_conditions,
+        comp_index,
+        comp_names,
+        freqs,
+        epoch_times,
+    )
+    plot_condition_mean_tf_maps(
+        onset,
         rows_participants,
         rows_conditions,
         conditions,
         freqs,
         epoch_times,
-        comp_index,
+        onset_index,
         epoch_marks=marks,
         equalize=False,
         save_path=epoch_dir / "condition_mean_tf_maps_onset.png",
-        **shared,
+        **{**shared, "component_names": onset_names},
     )
     plt.close("all")
     if not args.skip_participant_plots:

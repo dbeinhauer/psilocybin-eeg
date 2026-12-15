@@ -18,7 +18,7 @@ power, each frequency row minus its mean over the epoch and over the row's SD ov
 the whole recording (linear in the trials, so centring each trial first gives the
 same map). The channels' time z-score makes the recording's mean the zero, but a
 component's variance still depends on its filter and on the recording (``wᵀ R w``):
-the SD puts every recording's map in its own SDs, as the baseline's pooled SD does. the centring removes what the beat-locked passages differ
+the SD puts every recording's map in its own SDs, as the baseline's pooled SD does. The centring removes what the beat-locked passages differ
 from it by (kick passages against breakdowns), leaving only the rise and fall around
 the event. It is meant for an epoch with the event in the middle that spans one
 inter-event cycle (:data:`CENTRED_EPOCH_DEFAULTS`), where the epoch mean is the cycle
@@ -119,6 +119,19 @@ REFERENCES = ("baseline", "centred")
 CENTRED_EPOCH_DEFAULTS: dict[MusicTypeVariants, tuple[float, float]] = {
     MusicTypeVariants.PSYTRANCE: (0.205, 0.205),
     MusicTypeVariants.CLASSICAL: (0.4, 0.4),
+}
+#: Per piece, the read-outs a run makes when no epoch or reference is asked for:
+#: ``(reference, pre_s, post_s)``, ``None`` for the piece's default of that reference.
+#: Both references, and for PSYTRANCE the centred map also over CLASSIC's ±400 ms.
+DEFAULT_READOUTS: dict[
+    MusicTypeVariants, tuple[tuple[str, float | None, float | None], ...]
+] = {
+    MusicTypeVariants.PSYTRANCE: (
+        ("centred", None, None),
+        ("centred", 0.4, 0.4),
+        ("baseline", None, None),
+    ),
+    MusicTypeVariants.CLASSICAL: (("centred", None, None), ("baseline", None, None)),
 }
 
 

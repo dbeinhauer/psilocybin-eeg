@@ -46,11 +46,13 @@ continuous, each tested at 40 Hz for Placebo > 0 (Placebo sign flips) and Pl > P
 applies one ASSR CorrCA filter (CC 1 by default; `tracks`, `separate`, `placebo_fit`,
 `placebo_fit_all` stores) unchanged to the music recordings and reads it around the
 annotated music events (PSYTRANCE kicks, CLASSIC beats; epoch and baseline defaults per
-piece in `CENTRED_EPOCH_DEFAULTS` / `EPOCH_DEFAULTS`): event-locked TF maps, by
-default (`--reference centred`, stages 10 and 11) the mean over beats on an epoch with
-the beat in the middle, each frequency row minus its epoch mean over its
-whole-recording SD, or with `--reference baseline` (or `--baseline`) the pre-event
-baseline-normalised median; onset and
+piece in `CENTRED_EPOCH_DEFAULTS` / `EPOCH_DEFAULTS`): event-locked TF maps, either
+centred (`--reference centred`: the mean over beats on an epoch with the beat in the
+middle, each frequency row minus its epoch mean over its whole-recording SD) or the
+pre-event baseline-normalised median (`--reference baseline`). A run of stages 10, 11
+(and the stage-00 baseline) makes every read-out of `DEFAULT_READOUTS` on one
+projection: both references, and for PSYTRANCE also centred over ±400 ms; an explicit
+`--reference`/`--pre_s`/`--post_s`/`--baseline` makes one. Onset and
 whole-recording TF energies (SNR per condition and pooled, Pl − Ps) and the CorrCA ISC,
 each against a fixed-filter time-shift null (every recording circularly shifted); on a
 paired run, stage 09's condition-swap null (10,000 relabellings, all 2^P when fewer) for the Pl − Ps
@@ -74,6 +76,12 @@ and reads the components with stage 10's read-out. Because the fit is in-sample,
 time-shift null refits CorrCA on every surrogate (`corrca.shift_null_fits`) and reads
 the surrogate fit on the shifted data.
 The condition-swap null runs only for `separate`, the one fit blind to the labels.
+Stage 00's music PCA baseline (`scripts/run_music_pca_baseline.py`,
+`src/analysis/music_pca_baseline.py`, `run_music_pca_baseline.pbs`) applies `PC 1` and
+the `PCA N` channel mean (`U_N U_Nᵀ 1/C`) of the pooled music covariance with stage 10's
+read-out and stores each view's onset maps; stages 10 and 11 draw them as the two
+right-most columns of `condition_mean_tf_maps_onset.png` when a matching file exists
+(`--pca_baseline N`, 0 off).
 
 ## Environment
 
@@ -130,12 +138,13 @@ practice, by three CLI scripts too).
 - **`preprocessing/`** — `channel_prep` → `filtering` → `ica` → `time_alignment` for
   `psilo_music`; `stimulus_alignment` and `marker_shift` carry the ASSR path.
   `pipeline.py` orchestrates. Uses MNE `Raw`/`Epochs`.
-- **`analysis/`** — 17 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
+- **`analysis/`** — 18 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
   z-scoring + IVA polarity), `corrca.py` (Correlated Component Analysis, stage 06b),
   `wavelet_jica.py`, `iva_quality.py`,
   `iva_condition_comparison.py`, `condition_tracks.py`, `assr_trials.py`,
   `assr_variants.py`, `component_combination.py` and `pick_comparison.py` (stage 09),
   `music_beats_assr_component.py` (stage 10), `music_beats_corrca.py` (stage 11),
+  `music_pca_baseline.py` (stage 00, the music PCA baseline),
   `pca_polarity.py`, `data_representations.py` (`AnalysisData`), `summary.py`
   (`EEGSummarizedAnalyzer`). Input shape convention:
   `(n_subjects, n_channels, n_timepoints)`; wavelet tensors are

@@ -50,11 +50,15 @@
 #                          not the one asked for (shared projection, own outputs)
 #   EVENTS      []         empty = kick for PSYTRANCE, beat for CLASSIC; or any of
 #                          kick bass beat section
-#   REFERENCE   [centred]  centred: no pre-event window; the mean over trials,
-#                          each frequency row minus its mean over an epoch with
-#                          the event in the middle, over its whole-recording SD.
-#                          baseline: every trial referenced to its pre-event
-#                          window (the 06b/09 map); BASELINE alone selects it
+#   REFERENCE   []         empty, with PRE / POST / BASELINE empty too: every
+#                          default read-out on the one projection: centred and
+#                          baseline, and for PSYTRANCE also centred over ±400 ms
+#                          (CLASSIC's epoch). centred: no pre-event window; the
+#                          mean over trials, each frequency row minus its mean
+#                          over an epoch with the event in the middle, over its
+#                          whole-recording SD. baseline: every trial referenced
+#                          to its pre-event window (the 06b/09 map). Setting
+#                          REFERENCE, PRE, POST or BASELINE makes one read-out
 #   PRE / POST  []         epoch seconds before / after each event; empty = per
 #                          piece: centred PSYTRANCE 0.205 / 0.205 (one kick
 #                          period), CLASSIC 0.4 / 0.4; baseline PSYTRANCE
@@ -66,6 +70,10 @@
 #   SWAP_NULL   [1]        0: skip the condition-swap null (paired runs only)
 #   N_SWAPS     [10000]    relabellings drawn (all 2^P when 2^P <= N, so CLASSIC
 #                          is exact); 0 = all 2^P (P <= 17, ~20 min/component more)
+#   PCA_BASELINE [3]       N: draw the stage-00 music PCA baseline
+#                          (run_music_pca_baseline.pbs, N_PCA=N) as the right-most
+#                          columns of the onset maps when one matching the piece,
+#                          view, events and epoch is stored; 0: never
 # END USAGE
 #
 # WHAT IT DOES
@@ -162,7 +170,7 @@ echo "runs: $RUNS, PCA dimensions: $N_PCA, band: ${BAND:-broadband}, components:
 
 # The runner heredoc below is quoted, so these are read from the container
 # environment at run time rather than substituted here.
-for NAME in RUNS N_PCA BAND LOG_POWER COMPONENTS MUSIC CONDITIONS COHORT NO_COMPARISON MUSIC_PCA EVENTS PRE POST BASELINE REFERENCE SHIFT_NULL SWAP_NULL N_SWAPS; do
+for NAME in RUNS N_PCA BAND LOG_POWER COMPONENTS MUSIC CONDITIONS COHORT NO_COMPARISON MUSIC_PCA EVENTS PRE POST BASELINE REFERENCE SHIFT_NULL SWAP_NULL N_SWAPS PCA_BASELINE; do
     export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
 done
 
@@ -185,6 +193,7 @@ EXTRA=()
 [[ -n "${POST:-}" ]] && EXTRA+=(--post_s "$POST")
 [[ "${SWAP_NULL:-1}" == "0" ]] && EXTRA+=(--no_swap_null)
 EXTRA+=(--n_swaps "${N_SWAPS:-10000}")
+[[ -n "${PCA_BASELINE:-}" ]] && EXTRA+=(--pca_baseline "$PCA_BASELINE")
 
 echo "=== music beats x ASSR component: ${RUNS} at $(date) ==="
 python /mnt/scripts/run_music_beats_assr_component.py \

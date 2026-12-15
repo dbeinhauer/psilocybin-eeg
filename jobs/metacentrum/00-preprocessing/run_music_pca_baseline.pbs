@@ -1,0 +1,157 @@
+#!/bin/bash
+#PBS -N PSILO_MUSIC_PCA_BASELINE_00
+#PBS -l walltime=4:00:00
+#PBS -l select=1:ncpus=1:mem=32gb:scratch_local=10gb
+#PBS -m ae
+#PBS -j oe
+
+# ===========================================================================
+# run_music_pca_baseline.pbs
+#   A plain music PCA baseline, read around the music events like stages 10/11.
+#   READ-ONLY on the stores. Stage 00
+#
+# USAGE   (bash run_music_pca_baseline.pbs --help prints this block; submit from
+#          the repo root)
+#   qsub jobs/metacentrum/00-preprocessing/run_music_pca_baseline.pbs
+#       PCA 3, both pieces, every Placebo recording plus the paired
+#       Placebo-Psilocybin view, every stage-10 default read-out
+#   qsub -v MUSIC=PSYTRANCE,N_PCA=10 jobs/metacentrum/00-preprocessing/run_music_pca_baseline.pbs
+#       another PCA dimension (stages 10/11 then read it with --pca_baseline 10)
+#   qsub -v REFERENCE=baseline,PRE=0.1,POST=0.2 jobs/metacentrum/00-preprocessing/run_music_pca_baseline.pbs
+#       one other read-out, for stage 10/11 runs with the same settings
+#
+# PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
+#   N_PCA       [3]        PCs the 'PCA <N> mean' column keeps
+#   LOG_POWER   [0]        1: log10 power (for the '*_log' stage 10/11 runs)
+#   MUSIC       [CLASSIC PSYTRANCE]
+#   CONDITIONS  [Placebo]
+#   COHORT      [all]      all: every recording of each condition; paired
+#   NO_COMPARISON [0]      1: skip the paired Placebo-Psilocybin view
+#   EVENTS      []         empty = kick for PSYTRANCE, beat for CLASSIC
+#   REFERENCE   []         as stage 10: empty (with PRE / POST / BASELINE empty)
+#                          = every default read-out (centred and baseline, for
+#                          PSYTRANCE also centred ±400 ms); else the one asked for
+#   PRE / POST  []         epoch seconds; empty = stage 10's per-piece default
+#   BASELINE    []         'lo:hi' seconds (implies REFERENCE=baseline)
+# END USAGE
+#
+# WHAT IT DOES
+#
+# scripts/run_music_pca_baseline.py, for each piece:
+#   1. the channel covariance of the z-scored music power, pooled over every
+#      recording of both conditions (the per-recording cache of stage 10's
+#      --music_pca under results/psilo_music/music_channel_covariance/, computed
+#      where missing);
+#   2. two filters from its eigenvectors: PC 1 (positive on the ASSR electrodes)
+#      and 'PCA <N> mean', the music kept in its N leading PCs averaged over every
+#      channel;
+#   3. every recording projected through them, cut around the events and
+#      referenced as stage 10 does; the maps of each view stored for the onset
+#      figures of stages 10 and 11 (their right-most columns).
+#
+# A stage 10/11 run draws the baseline only when its piece, view, events, epoch,
+# reference and power scale match a stored one: run this job with the same
+# settings as the stage 10/11 runs it should accompany.
+#
+# OUTPUT
+#   results/psilo_music/music_pca_baseline__<raw|log>__pca<N>__<Music>__<view>__<events>__<epoch>.npz
+#   plots/00-preprocessing/<Placebo|JoinedSeparate>_<Music>/broadband/music_pca_baseline/pca_<N>/<events>/<epoch>/
+#       condition_mean_tf_maps_onset.png
+#
+# RESOURCES
+#   Every recording a view reads is read once at every bin (~5 GB each), as in a
+#   stage 10 run; with the covariance cached that read is the whole job (about
+#   1-1.5 h per piece). One bin block at a time is held (~1 GB), so mem=32gb;
+#   I/O-bound, so one CPU.
+# ===========================================================================
+
+# --help: print the USAGE block above and exit, without submitting or running
+# anything (bash <this job>.pbs --help).
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    sed -n '/^# USAGE/,/^# END USAGE/{/^# END USAGE/d;s/^# \{0,1\}//;p}' "$0"
+    exit 0
+fi
+
+set -e
+
+cleanup() {
+  echo "Running clean_scratch at $(date)"
+  clean_scratch
+}
+trap cleanup EXIT
+
+echo "Task started at $(date)"
+
+PROJECT_NAME="psilocybin-eeg"
+SERVER_LOCATION="praha1"
+DATADIR="/storage/$SERVER_LOCATION/home/$USER/$PROJECT_NAME"
+SIF_IMAGE="/storage/$SERVER_LOCATION/home/$USER/singularity-images/psilo_music_new.sif"
+
+export TMPDIR=$SCRATCHDIR
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+
+test -n "$SCRATCHDIR" || {
+  echo >&2 "SCRATCHDIR is not set!"
+  exit 1
+}
+
+cd "$DATADIR" || {
+  echo >&2 "Failed to enter DATADIR"
+  exit 1
+}
+
+cd "$SCRATCHDIR"
+
+N_PCA="${N_PCA:-3}"
+MUSIC="${MUSIC:-CLASSIC PSYTRANCE}"
+CONDITIONS="${CONDITIONS:-Placebo}"
+COHORT="${COHORT:-all}"
+echo "music PCA baseline: PCA $N_PCA, music: $MUSIC, conditions: $CONDITIONS ($COHORT), events: ${EVENTS:-default}, reference: ${REFERENCE:-every default}"
+
+# The runner heredoc below is quoted, so these are read from the container
+# environment at run time rather than substituted here.
+for NAME in N_PCA LOG_POWER MUSIC CONDITIONS COHORT NO_COMPARISON EVENTS PRE POST BASELINE REFERENCE; do
+    export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
+done
+
+cat << 'EOF' > run_inside.sh
+#!/bin/bash
+set -e
+source /opt/myproject/.venv/bin/activate
+
+DATA_DIR="/mnt/data/processed"
+
+EXTRA=()
+[[ "${LOG_POWER:-0}" == "1" ]] && EXTRA+=(--log_power)
+[[ -n "${EVENTS:-}" ]] && EXTRA+=(--event_kinds $EVENTS)
+[[ -n "${BASELINE:-}" ]] && EXTRA+=("--baseline=$BASELINE")
+[[ -n "${REFERENCE:-}" ]] && EXTRA+=(--reference "$REFERENCE")
+[[ "${NO_COMPARISON:-0}" == "1" ]] && EXTRA+=(--no_comparison)
+[[ -n "${PRE:-}" ]] && EXTRA+=(--pre_s "$PRE")
+[[ -n "${POST:-}" ]] && EXTRA+=(--post_s "$POST")
+
+echo "=== music PCA baseline at $(date) ==="
+python /mnt/scripts/run_music_pca_baseline.py \
+    --n_pca "${N_PCA}" \
+    --music_type ${MUSIC} \
+    --conditions ${CONDITIONS} \
+    --cohort "${COHORT}" \
+    "${EXTRA[@]}" \
+    --wavelet_data_dir "$DATA_DIR" \
+    --processed_dir "$DATA_DIR" \
+    --results_dir /mnt/results/psilo_music \
+    --save_dir /mnt/plots
+EOF
+
+chmod +x run_inside.sh
+
+echo "Running inside Singularity at $(date)"
+
+singularity exec --nv -B "$DATADIR":/mnt "$SIF_IMAGE" bash run_inside.sh || {
+    echo >&2 "Python script failed"
+    exit 1
+}
+
+echo "Task finished at $(date)"
+
+clean_scratch

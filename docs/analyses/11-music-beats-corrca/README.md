@@ -126,7 +126,9 @@ others):
 - new here, `condition_mean_tf_maps_whole.png`: the condition mean of the binned
   (`--whole_bin_s`) time-z-scored maps over the whole piece. A row of z-scored maps
   averages away from 0 only where the listeners share a moment. This is what the
-  `whole_snr` metric scores.
+  `whole_snr` metric scores;
+- beside the components in the onset figure, the stage-00 music PCA baseline (`PC 1`
+  and the `PCA 3` channel mean) when it is stored for the same read-out, as in stage 10.
 
 `--conditions` and `--cohort` choose the recordings read, as in stage 10. The fit
 always reads its own. With `placebo_fit_all` and the default paired cohort, the fit
@@ -236,8 +238,12 @@ condition comparison is the paired Wilcoxon of the leave-one-out ISC
                 swap_null.png
 
 `<view>` is the conditions read and the cohort (`Placebo-Psilocybin_paired`,
-`Placebo_all`). `<epoch>` is stage 10's token (`epoch_-205_205ms__centred` by
-default, `epoch_-50_150ms__baseline_-50_-20ms` with `--reference baseline`).
+`Placebo_all`). `<epoch>` is stage 10's token, one per read-out. As in stage 10, a
+run makes every default read-out (centred and baseline, and for PSYTRANCE also the
+centred map over ±400 ms) on the same fit, projection and refits. Each read-out
+repeats the refit null's read-out, so a PSYTRANCE run with two views costs about
+three times the read-out of one. `--reference`, `--pre_s`, `--post_s` or `--baseline`
+asks for one read-out.
 
 ## Next steps
 

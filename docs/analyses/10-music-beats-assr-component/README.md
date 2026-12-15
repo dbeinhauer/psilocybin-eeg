@@ -47,12 +47,18 @@ bass notes), `beat` (CLASSIC) or `section`. The default is each piece's alignmen
 events: kicks for PSYTRANCE, beats for CLASSIC. Doubtful labels are dropped unless
 `--keep_uncertain` is given. `--min_gap_s` thins events that are too close.
 
-Around each event a `[-pre_s, post_s)` trial is cut. By default the map is the
-**centred** one (`--reference centred`, below): the event in the middle of the epoch,
-no pre-event window. With `--reference baseline` (or `--baseline` alone) each trial is
+Around each event a `[-pre_s, post_s)` trial is cut. There are two references. The
+**centred** map (`--reference centred`, below) has the event in the middle of the epoch
+and no pre-event window. With `--reference baseline` (or `--baseline` alone) each trial is
 normalised the stage-06b way (`assr_trials.baseline_normalise`): the mean of its baseline window is
 subtracted and it is divided by the baseline SD pooled over the recording's trials.
 The median over trials is kept. The map is in units of the baseline SD.
+
+**Every run makes several read-outs** on the one projection (`DEFAULT_READOUTS`):
+the centred and the baseline map, and for PSYTRANCE also the centred map over
+CLASSIC's ±400 ms (about two kick periods). Each read-out gets its own `<epoch>`
+directory and result files. `--reference`, `--pre_s`, `--post_s` or `--baseline`
+asks for one read-out instead.
 
 The baseline window stops short of the onset. The defaults depend on the piece
 (`EPOCH_DEFAULTS`):
@@ -97,7 +103,7 @@ example 5 cycles at 40 Hz, σ_t ≈ 20 ms), at the cost of frequency resolution.
   use no baseline at all. If they show synchrony and the onset ones do not, the
   baseline (or the blur above) is hiding it.
 
-### The centred reference (`--reference centred`, the default)
+### The centred reference (`--reference centred`)
 
 The music has no silent gap before an event: the window before a kick holds the
 previous off-beat bass note's response (205 ms earlier) and, through the blur above,
@@ -337,8 +343,14 @@ filter in both conditions, so the condition-swap null holds for the comparison.
         swap_null.png, isc_time.png,
         condition_isc.png, frequency_isc.png, topomaps_CC<k>.png
 
-`<epoch>` is, e.g., `epoch_-205_205ms__centred` (the default), or
-`epoch_-50_150ms__baseline_-50_-20ms` with `--reference baseline`.
+The onset figure's two right-most columns are the stage-00 music PCA baseline
+(`PC 1` and the `PCA 3` channel mean; `docs/analyses/00-preprocessing/README.md`),
+drawn when its maps for the same piece, view, events and epoch are stored
+(`--pca_baseline N`, 0 off).
+
+`<epoch>` is one directory per read-out: for PSYTRANCE `epoch_-205_205ms__centred`,
+`epoch_-400_400ms__centred` and `epoch_-50_150ms__baseline_-50_-20ms`; for CLASSIC
+`epoch_-400_400ms__centred` and `epoch_-250_530ms__baseline_-250_-50ms`.
 
 ## Next steps
 

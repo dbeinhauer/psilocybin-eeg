@@ -137,10 +137,41 @@ binary ROI built exactly as 06b's `ASSR-mask (full)` — on the same 12 paired p
 that row reproduces 06b's numbers to < 1e-8. The ROI row stays on raw power for the log
 pipelines too, so all eight are read against one reference.
 
+## A music PCA baseline for the beat-locked maps
+
+Stages 10 and 11 read a spatial filter around the music's beats: an ASSR CorrCA
+component, or one fitted on the music. `scripts/run_music_pca_baseline.py`
+(`src/analysis/music_pca_baseline.py`, `run_music_pca_baseline.pbs`) gives the same
+read-out with no fitted filter, as a reference point. The music power is z-scored
+along time per (channel, frequency), as in every CorrCA workflow. The channel
+covariance is pooled over every recording of the piece, both conditions, and read from
+the per-recording cache stage 10's `--music_pca` writes. Its eigenvectors give two
+filters:
+
+- **`PC 1`**, the leading eigenvector. Its sign makes its mean over the ASSR
+  electrodes positive.
+- **`PCA <N> mean`** (N = 3 by default), the music kept in its N leading PCs and
+  averaged over every channel, `w = U_N U_Nᵀ 1 / C`. It is linear and has no sign to
+  choose.
+
+Both are applied, cut and referenced exactly as stage 10 does: the same epoch
+defaults, `--reference`, events and views (every Placebo recording, plus the paired
+Placebo − Psilocybin view). Each view's maps are stored. A stage 10 or 11 run then draws
+them as the two right-most columns of its `condition_mean_tf_maps_onset.png` when a
+file matching its piece, view, events, epoch, reference, power scale and `--n_times`
+exists (`--pca_baseline N` picks the N, 0 turns it off). Otherwise it draws without
+them and logs why.
+
+The baseline asks how much of a component's beat-locked map any broad spatial summary
+of the music would show. If CC 1 looks like `PC 1`, the filter adds little beyond the
+music's dominant mode.
+
 ## Outputs
 
 ```
 plots/00-preprocessing/{label}/{analysis_type}/
+plots/00-preprocessing/<Placebo|JoinedSeparate>_<Music>/broadband/music_pca_baseline/pca_{n}/<events>/<epoch>/
+results/psilo_music/music_pca_baseline__<raw|log>__pca{n}__<Music>__<view>__<events>__<epoch>.npz
 plots/00-preprocessing/assr_roi_tf_variants/ASSR/pca_{n}/      # both conditions in one tree
 results/assr/assr_roi_tf_variants/ASSR/
 ```
