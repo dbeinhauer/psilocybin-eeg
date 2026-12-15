@@ -463,9 +463,11 @@ def run_store(
     rng = np.random.default_rng(args.seed)
     data = pc.PickData.build(
         sign_vectors=ctx.sign_vectors,
-        signed_vectors=cc.with_negations(ctx.sign_vectors)[0]
-        if args.signs == "both"
-        else ctx.sign_vectors,
+        signed_vectors=(
+            cc.with_negations(ctx.sign_vectors)[0]
+            if args.signs == "both"
+            else ctx.sign_vectors
+        ),
         values={
             cell: (stats40[conditions[0]][cell], stats40[conditions[1]][cell])
             for cell in stats40[conditions[0]]
@@ -572,9 +574,11 @@ def run_store(
                     "wilcoxon_p_in_sample": separation_test["p"],
                     "same_sign": separation_test["same sign"],
                     **{
-                        column: pc.joint_p(t_nulls[null])
-                        if null in t_nulls and n_relabellings > 1
-                        else np.nan
+                        column: (
+                            pc.joint_p(t_nulls[null])
+                            if null in t_nulls and n_relabellings > 1
+                            else np.nan
+                        )
                         for null, column in _P_COLUMNS.items()
                     },
                     "n_relabellings": n_relabellings,

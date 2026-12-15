@@ -1503,9 +1503,9 @@ def _run_tf_energy(
                         "wilcoxon_p_in_sample": wilcoxon["p"],
                         "same_sign": wilcoxon["same sign"],
                         "p_joint": np.nan if args.no_null else test.p[r],
-                        "loo_picks": np.nan
-                        if choices is None
-                        else int((choices == m).sum()),
+                        "loo_picks": (
+                            np.nan if choices is None else int((choices == m).sum())
+                        ),
                     }
                 )
             top_rows.extend(rows)
