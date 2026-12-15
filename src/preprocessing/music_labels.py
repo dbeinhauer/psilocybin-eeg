@@ -1013,9 +1013,13 @@ def music_events_path(
     condition: ConditionVariants,
     music_type: MusicTypeVariants,
     experiment: ExperimentNames = ExperimentNames.PSILO_MUSIC,
+    root: Path | None = None,
 ) -> Path:
-    """``<Condition>_<MusicType>.music_events.csv`` next to the label's array."""
-    return concatenated_dir(experiment) / (
+    """``<Condition>_<MusicType>.music_events.csv`` next to the label's array.
+
+    :param root: Processed-data root; ``None`` uses the project's.
+    """
+    return concatenated_dir(experiment, root) / (
         f"{dataset_label(condition, music_type)}{ProjectPaths.MUSIC_EVENTS_SUFFIX}"
     )
 
@@ -1061,6 +1065,7 @@ def load_music_events(
     n_frames: int | None = None,
     kinds: Sequence[MusicEventKinds] | None = None,
     experiment: ExperimentNames = ExperimentNames.PSILO_MUSIC,
+    root: Path | None = None,
 ) -> pd.DataFrame:
     """The music events of one label, on its cropped clock (= the store's).
 
@@ -1074,11 +1079,12 @@ def load_music_events(
         of this length (a run cut short with ``--n_times``).
     :param kinds: Keep only these event kinds.
     :param experiment: The experiment.
+    :param root: Processed-data root; ``None`` uses the project's.
     :return: Columns ``label_time_s``, ``kind``, ``text``, ``accent``, ``uncertain``,
         ``time_s`` and, with *sfreq*, ``frame``.
     :raises FileNotFoundError: If the time alignment has not written the file.
     """
-    path = music_events_path(condition, music_type, experiment)
+    path = music_events_path(condition, music_type, experiment, root)
     if not path.exists():
         raise FileNotFoundError(
             f"No music events at {path}; scripts/run_time_alignment.py writes them."

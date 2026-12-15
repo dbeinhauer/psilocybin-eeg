@@ -21,6 +21,7 @@ channels, ICA activations, wavelet amplitudes, mean responses).
 | `condition_tracks.py` | Pooling and concatenating condition tracks along the subject or time axis |
 | `assr_trials.py` | ASSR trial statistics, SNR, and polarity handling |
 | `pca_polarity.py` | PC1 sign alignment across recordings |
+| `music_beats_assr_component.py` | Stage 10: an ASSR CorrCA filter on the music — projection, event-locked TF maps, music ISC and forward patterns |
 
 Frequency band ranges live in `src/definitions/frequency.py`, not here.
 

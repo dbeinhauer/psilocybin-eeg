@@ -1,0 +1,163 @@
+#!/bin/bash
+#PBS -N PSILO_MUSIC_BEATS_ASSR_COMPONENT_10
+#PBS -l walltime=4:00:00
+#PBS -l select=1:ncpus=2:mem=32gb:scratch_local=10gb
+#PBS -m ae
+#PBS -j oe
+
+# ===========================================================================
+# run_music_beats_assr_component.pbs
+#   An ASSR CorrCA component applied to the music, locked to the music events.
+#   READ-ONLY on the stores. Stage 10
+#
+# USAGE   (bash run_music_beats_assr_component.pbs --help prints this block)
+#   qsub run_music_beats_assr_component.pbs
+#       CC 1 of the tracks run at N_PCA=5, both pieces, both conditions (paired),
+#       PSYTRANCE kicks and CLASSIC beats
+#   qsub -v RUNS="placebo_fit_all separate",N_PCA=3 -l walltime=8:00:00 run_music_beats_assr_component.pbs
+#       several stores (about 1-1.5 h per store for both pieces)
+#   qsub -v MUSIC=PSYTRANCE,EVENTS=bass run_music_beats_assr_component.pbs
+#       the off-beat bass notes instead of the kicks
+#   qsub -v CONDITIONS=Placebo,COHORT=all run_music_beats_assr_component.pbs
+#       Placebo alone, every valid recording
+#
+# PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
+#   RUNS        [tracks]   stage-06b stores, any of: tracks (time-axis join),
+#                          separate (subject-axis join), placebo_fit (paired
+#                          Placebo), placebo_fit_all (every valid Placebo)
+#   N_PCA       [5]        the component count of the store
+#   BAND        []         empty = broadband store; or a band token, e.g. 30-50hz
+#   LOG_POWER   [0]        1: the '*_log' twin store (music read as log10 power)
+#   COMPONENTS  [1]        1-based store components applied, e.g. "1 2"
+#   MUSIC       [CLASSIC PSYTRANCE]
+#   CONDITIONS  [Placebo Psilocybin]
+#   COHORT      [paired]   paired: participants with both conditions; all
+#   EVENTS      []         empty = kick for PSYTRANCE, beat for CLASSIC; or any of
+#                          kick bass beat section
+#   PRE / POST  [0.2 / 0.4] epoch seconds before / after each event
+#   BASELINE    []         empty = all of t < 0; or 'lo:hi' seconds, e.g. -0.2:-0.05
+# END USAGE
+#
+# WHAT IT DOES
+#
+# scripts/run_music_beats_assr_component.py, for each store in RUNS and each piece:
+#   1. every music recording's wavelet power is z-scored along time per
+#      (channel, frequency), as the ASSR fit's input was, and projected through
+#      the chosen components' stored filters at every frequency;
+#   2. a trial is cut around every annotated event, normalised by its pre-event
+#      window and the median over trials kept (the 06b/09 onset TF map);
+#   3. the component's ISC on the music (whole map per condition, paired
+#      Wilcoxon; and per frequency) and its forward pattern on the music data.
+#
+# Needs the stage-06b store of each run at N_PCA (its fit job), the music wavelet
+# store and the music events (scripts/run_time_alignment.py). A missing store
+# skips only its run.
+#
+# OUTPUT
+#   results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<events>__*.{csv,npz}
+#   plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/<events>/
+#       condition_mean_tf_maps_onset.png, participants/onset_*.png,
+#       condition_isc.png, frequency_isc.png, topomaps_CC<k>.png
+#
+# RESOURCES
+#   Every music recording is read once at every bin (~5 GB float32 each, five
+#   bins at a time, ~30-60 s of I/O). The projected component (~0.4 GB per
+#   condition and component) and one recording's trials are held at once, well
+#   below mem=32gb. numpy z-scoring is single-threaded; projections and
+#   covariances use BLAS (2 threads).
+# ===========================================================================
+
+# --help: print the USAGE block above and exit, without submitting or running
+# anything (bash <this job>.pbs --help).
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    sed -n '/^# USAGE/,/^# END USAGE/{/^# END USAGE/d;s/^# \{0,1\}//;p}' "$0"
+    exit 0
+fi
+
+set -e
+
+cleanup() {
+  echo "Running clean_scratch at $(date)"
+  clean_scratch
+}
+trap cleanup EXIT
+
+echo "Task started at $(date)"
+
+PROJECT_NAME="psilocybin-eeg"
+SERVER_LOCATION="praha1"
+DATADIR="/storage/$SERVER_LOCATION/home/$USER/$PROJECT_NAME"
+SIF_IMAGE="/storage/$SERVER_LOCATION/home/$USER/singularity-images/psilo_music_new.sif"
+
+export TMPDIR=$SCRATCHDIR
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+
+test -n "$SCRATCHDIR" || {
+  echo >&2 "SCRATCHDIR is not set!"
+  exit 1
+}
+
+cd "$DATADIR" || {
+  echo >&2 "Failed to enter DATADIR"
+  exit 1
+}
+
+cd "$SCRATCHDIR"
+
+RUNS="${RUNS:-tracks}"
+N_PCA="${N_PCA:-5}"
+COMPONENTS="${COMPONENTS:-1}"
+MUSIC="${MUSIC:-CLASSIC PSYTRANCE}"
+CONDITIONS="${CONDITIONS:-Placebo Psilocybin}"
+COHORT="${COHORT:-paired}"
+echo "runs: $RUNS, PCA dimensions: $N_PCA, band: ${BAND:-broadband}, components: $COMPONENTS, music: $MUSIC, conditions: $CONDITIONS ($COHORT), events: ${EVENTS:-default}"
+
+# The runner heredoc below is quoted, so these are read from the container
+# environment at run time rather than substituted here.
+for NAME in RUNS N_PCA BAND LOG_POWER COMPONENTS MUSIC CONDITIONS COHORT EVENTS PRE POST BASELINE; do
+    export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
+done
+
+cat << 'EOF' > run_inside.sh
+#!/bin/bash
+set -e
+source /opt/myproject/.venv/bin/activate
+
+DATA_DIR="/mnt/data/processed"
+
+EXTRA=()
+[[ -n "${BAND:-}" ]] && EXTRA+=(--band "$BAND")
+[[ "${LOG_POWER:-0}" == "1" ]] && EXTRA+=(--log_power)
+[[ -n "${EVENTS:-}" ]] && EXTRA+=(--event_kinds $EVENTS)
+[[ -n "${BASELINE:-}" ]] && EXTRA+=("--baseline=$BASELINE")
+
+echo "=== music beats x ASSR component: ${RUNS} at $(date) ==="
+python /mnt/scripts/run_music_beats_assr_component.py \
+    --runs ${RUNS} \
+    --n_pca "${N_PCA}" \
+    --components ${COMPONENTS} \
+    --music_type ${MUSIC} \
+    --conditions ${CONDITIONS} \
+    --cohort "${COHORT}" \
+    --pre_s "${PRE:-0.2}" \
+    --post_s "${POST:-0.4}" \
+    "${EXTRA[@]}" \
+    --store_dir "$DATA_DIR" \
+    --wavelet_data_dir "$DATA_DIR" \
+    --processed_dir "$DATA_DIR" \
+    --results_dir /mnt/results/psilo_music \
+    --save_dir /mnt/plots
+EOF
+
+chmod +x run_inside.sh
+
+echo "Running inside Singularity at $(date)"
+
+singularity exec --nv -B "$DATADIR":/mnt "$SIF_IMAGE" bash run_inside.sh || {
+    echo >&2 "Python script failed"
+    exit 1
+}
+
+echo "Task finished at $(date)"
+
+clean_scratch

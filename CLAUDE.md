@@ -41,7 +41,13 @@ compares every pick on one footing: picked on the 40 Hz value, the trial-mean on
 map or the whole-recording map, by Placebo SNR or Pl − Ps, single CC, binary or
 continuous, each tested at 40 Hz for Placebo > 0 (Placebo sign flips) and Pl > Ps
 (condition swaps), with the procedure redone under every relabelling of each null
-(parallel workers).
+(parallel workers). Stage 10 (`10-music-beats-assr-component`,
+`scripts/run_music_beats_assr_component.py`, `src/analysis/music_beats_assr_component.py`)
+applies one ASSR CorrCA filter (CC 1 by default; `tracks`, `separate`, `placebo_fit`,
+`placebo_fit_all` stores) unchanged to the music recordings and reads it around the
+annotated music events (PSYTRANCE kicks, CLASSIC beats): event-locked baseline-normalised
+TF maps, the component's ISC on the music (whole map and per frequency), and its forward
+pattern on the music data beside the ASSR filter and pattern.
 
 ## Environment
 
@@ -98,11 +104,12 @@ practice, by three CLI scripts too).
 - **`preprocessing/`** — `channel_prep` → `filtering` → `ica` → `time_alignment` for
   `psilo_music`; `stimulus_alignment` and `marker_shift` carry the ASSR path.
   `pipeline.py` orchestrates. Uses MNE `Raw`/`Epochs`.
-- **`analysis/`** — 15 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
+- **`analysis/`** — 16 modules: `isc.py`, `mean_variance.py`, `wavelet_ica.py` (time-axis
   z-scoring + IVA polarity), `corrca.py` (Correlated Component Analysis, stage 06b),
   `wavelet_jica.py`, `iva_quality.py`,
   `iva_condition_comparison.py`, `condition_tracks.py`, `assr_trials.py`,
   `assr_variants.py`, `component_combination.py` and `pick_comparison.py` (stage 09),
+  `music_beats_assr_component.py` (stage 10),
   `pca_polarity.py`, `data_representations.py` (`AnalysisData`), `summary.py`
   (`EEGSummarizedAnalyzer`). Input shape convention:
   `(n_subjects, n_channels, n_timepoints)`; wavelet tensors are
@@ -112,10 +119,11 @@ practice, by three CLI scripts too).
   wavelet store as frame-rate log power, `(subjects, features, frames)`),
   `encoders.py` (`@register_encoder` registry), `training.py` (InfoNCE, batch sampler,
   train loop, embedding), `synchrony.py` (group synchrony + time-shift null, numpy only).
-- **`visualization/`** — 11 modules: `preprocessing_plots`, `isc_plots`,
+- **`visualization/`** — 12 modules: `preprocessing_plots`, `isc_plots`,
   `mean_variance_plots`, `wavelet_plots`, `iva_quality_plots`, `iva_condition_plots`
   (also drawn by stage 06b, `component_prefix="CC"`), `corrca_plots`, `jica_plots`,
-  `assr_filter_plots`, `assr_snr_plots`, `contrastive_plots`. Seaborn for statistical plots, Matplotlib for
+  `assr_filter_plots`, `assr_snr_plots`, `contrastive_plots`,
+  `music_beats_assr_component_plots`. Seaborn for statistical plots, Matplotlib for
   topomaps. Most plot functions take an optional `save_path`, but this is not universal —
   `preprocessing_plots.py` uses `plot_path` / `save_fig` instead.
 - **`filtering/`** — `DatasetFilter`, metadata-level DataFrame filtering.
@@ -153,7 +161,7 @@ check the data before pruning one.
 ### Notebooks
 
 `notebooks/NN-<kebab-case-name>/`, stages `00-preprocessing` through
-`08-contrastive-synchrony`. Imports go in the first cell with `# noqa: E402` after the
+`10-music-beats-assr-component`. Imports go in the first cell with `# noqa: E402` after the
 `sys.path.insert` block.
 
 **A notebook is for parameter selection**, not for holding workflow logic: config, the
@@ -213,7 +221,7 @@ but the order never changes. Band files are prefixed with the band name.
 
 ## HPC
 
-PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (67 of them), which is
+PBS job templates live in `jobs/metacentrum/{NN}-{analysis-name}/` (68 of them), which is
 the only cluster target. Each template runs its script inside a container via a heredoc'd
 inner script. When adding one, copy an existing template's resource shape rather than inventing
 a new one, and keep the job in the stage directory matching its script.
