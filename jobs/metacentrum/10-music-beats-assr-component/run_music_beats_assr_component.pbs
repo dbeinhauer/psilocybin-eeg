@@ -1,6 +1,6 @@
 #!/bin/bash
 #PBS -N PSILO_MUSIC_BEATS_ASSR_COMPONENT_10
-#PBS -l walltime=4:00:00
+#PBS -l walltime=6:00:00
 #PBS -l select=1:ncpus=2:mem=32gb:scratch_local=10gb
 #PBS -m ae
 #PBS -j oe
@@ -15,11 +15,13 @@
 #       CC 1 of the tracks run at N_PCA=5, both pieces, both conditions (paired),
 #       PSYTRANCE kicks and CLASSIC beats
 #   qsub -v RUNS="placebo_fit_all separate",N_PCA=3 -l walltime=8:00:00 run_music_beats_assr_component.pbs
-#       several stores (about 1-1.5 h per store for both pieces)
+#       several stores (about 1.5-2 h per store for both pieces)
 #   qsub -v MUSIC=PSYTRANCE,EVENTS=bass run_music_beats_assr_component.pbs
 #       the off-beat bass notes instead of the kicks
 #   qsub -v CONDITIONS=Placebo,COHORT=all run_music_beats_assr_component.pbs
-#       Placebo alone, every valid recording
+#       the Placebo-only variant: Placebo alone, every valid recording
+#   qsub -v MUSIC=CLASSIC,BASELINE=-0.25:-0.1 run_music_beats_assr_component.pbs
+#       another baseline window (each epoch / baseline gets its own directory)
 #
 # PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
 #   RUNS        [tracks]   stage-06b stores, any of: tracks (time-axis join),
@@ -34,8 +36,13 @@
 #   COHORT      [paired]   paired: participants with both conditions; all
 #   EVENTS      []         empty = kick for PSYTRANCE, beat for CLASSIC; or any of
 #                          kick bass beat section
-#   PRE / POST  [0.2 / 0.4] epoch seconds before / after each event
-#   BASELINE    []         empty = all of t < 0; or 'lo:hi' seconds, e.g. -0.2:-0.05
+#   PRE / POST  []         epoch seconds before / after each event; empty = per
+#                          piece: PSYTRANCE 0.05 / 0.15, CLASSIC 0.25 / 0.53
+#   BASELINE    []         'lo:hi' seconds; empty = per piece: PSYTRANCE
+#                          -0.05:-0.02, CLASSIC -0.25:-0.05
+#   SHIFT_NULL  [200]      surrogates of the fixed-filter time-shift null; 0 skips
+#   SWAP_NULL   [1]        0: skip the condition-swap null (paired runs only)
+#   N_SWAPS     []         empty = all 2^P relabellings (P <= 17); or N drawn
 # END USAGE
 #
 # WHAT IT DOES
@@ -46,7 +53,15 @@
 #      the chosen components' stored filters at every frequency;
 #   2. a trial is cut around every annotated event, normalised by its pre-event
 #      window and the median over trials kept (the 06b/09 onset TF map);
-#   3. the component's ISC on the music (whole map per condition, paired
+#   3. TF-map metrics (onset and whole-recording energy: SNR per condition and
+#      pooled, Placebo - Psilocybin; CorrCA ISC) against the time-shift null: the
+#      same filter on every recording circularly shifted by its own random lag;
+#   4. on a paired run, the condition-swap null of stage 09: Placebo - Psilocybin
+#      energies and the conditions' SNR and ISC differences under every
+#      relabelling of the participants' two recordings;
+#   5. the ISC over time (CorrCA's ratio over each sliding window's every
+#      frequency and frame) with the shift null's pointwise band;
+#   6. the component's ISC on the music (whole map per condition, paired
 #      Wilcoxon; and per frequency) and its forward pattern on the music data.
 #
 # Needs the stage-06b store of each run at N_PCA (its fit job), the music wavelet
@@ -55,8 +70,10 @@
 #
 # OUTPUT
 #   results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<events>__*.{csv,npz}
-#   plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/<events>/
+#   plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/<events>/<epoch>/
 #       condition_mean_tf_maps_onset.png, participants/onset_*.png,
+#       shift_null_isc.png, shift_null_contrast.png, shift_null_snr.png,
+#       swap_null.png, isc_time.png,
 #       condition_isc.png, frequency_isc.png, topomaps_CC<k>.png
 #
 # RESOURCES
@@ -64,7 +81,11 @@
 #   bins at a time, ~30-60 s of I/O). The projected component (~0.4 GB per
 #   condition and component) and one recording's trials are held at once, well
 #   below mem=32gb. numpy z-scoring is single-threaded; projections and
-#   covariances use BLAS (2 threads).
+#   covariances use BLAS (2 threads). The shift null rebuilds every recording's
+#   onset map per surrogate (~2-4 s per surrogate and piece): ~10-15 min per
+#   piece at SHIFT_NULL=200. The exact swap null is dominated by the whole-recording
+#   maps: ~20 min per component for PSYTRANCE (2^17 relabellings), ~1 min for
+#   CLASSIC (2^13).
 # ===========================================================================
 
 # --help: print the USAGE block above and exit, without submitting or running
@@ -114,7 +135,7 @@ echo "runs: $RUNS, PCA dimensions: $N_PCA, band: ${BAND:-broadband}, components:
 
 # The runner heredoc below is quoted, so these are read from the container
 # environment at run time rather than substituted here.
-for NAME in RUNS N_PCA BAND LOG_POWER COMPONENTS MUSIC CONDITIONS COHORT EVENTS PRE POST BASELINE; do
+for NAME in RUNS N_PCA BAND LOG_POWER COMPONENTS MUSIC CONDITIONS COHORT EVENTS PRE POST BASELINE SHIFT_NULL SWAP_NULL N_SWAPS; do
     export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
 done
 
@@ -130,6 +151,10 @@ EXTRA=()
 [[ "${LOG_POWER:-0}" == "1" ]] && EXTRA+=(--log_power)
 [[ -n "${EVENTS:-}" ]] && EXTRA+=(--event_kinds $EVENTS)
 [[ -n "${BASELINE:-}" ]] && EXTRA+=("--baseline=$BASELINE")
+[[ -n "${PRE:-}" ]] && EXTRA+=(--pre_s "$PRE")
+[[ -n "${POST:-}" ]] && EXTRA+=(--post_s "$POST")
+[[ "${SWAP_NULL:-1}" == "0" ]] && EXTRA+=(--no_swap_null)
+[[ -n "${N_SWAPS:-}" ]] && EXTRA+=(--n_swaps "$N_SWAPS")
 
 echo "=== music beats x ASSR component: ${RUNS} at $(date) ==="
 python /mnt/scripts/run_music_beats_assr_component.py \
@@ -139,8 +164,7 @@ python /mnt/scripts/run_music_beats_assr_component.py \
     --music_type ${MUSIC} \
     --conditions ${CONDITIONS} \
     --cohort "${COHORT}" \
-    --pre_s "${PRE:-0.2}" \
-    --post_s "${POST:-0.4}" \
+    --shift_null "${SHIFT_NULL:-200}" \
     "${EXTRA[@]}" \
     --store_dir "$DATA_DIR" \
     --wavelet_data_dir "$DATA_DIR" \

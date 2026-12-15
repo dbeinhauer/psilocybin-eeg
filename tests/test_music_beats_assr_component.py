@@ -258,23 +258,31 @@ class TestShiftedIsc:
 
 
 class TestWindowedIsc:
-    def test_matches_the_reference_implementation(self):
-        from src.analysis.isc import compute_sliding_window_isc
+    def test_every_window_is_the_corrca_isc_of_its_slice(self):
+        from src.analysis.corrca import projected_isc
 
         rng = np.random.default_rng(10)
-        signals = rng.normal(size=(4, 2, 300)) + rng.normal(size=(1, 2, 300))
-        ours, starts = mb.windowed_loo_isc(signals, width=50, step=25)
-        theirs, _times = compute_sliding_window_isc(signals, 0.5, 0.25, sfreq=100.0)
-        np.testing.assert_allclose(ours, theirs.T, atol=1e-10)
+        shared = rng.normal(size=(2, 3, 300))
+        sources = shared + 2 * rng.normal(size=(4, 2, 3, 300)) + 5.0  # offset cancels
+        ours, starts = mb.windowed_isc(sources, width=50, step=25)
         np.testing.assert_array_equal(starts, np.arange(0, 251, 25))
+        expected = np.stack(
+            [projected_isc(sources[..., s : s + 50]) for s in starts], axis=-1
+        )
+        np.testing.assert_allclose(ours, expected, atol=1e-10)
 
-    def test_frequency_mean_weighs_every_row_equally(self):
+    def test_shifts_are_rolls(self):
+        from src.analysis.corrca import projected_isc
+
         rng = np.random.default_rng(11)
-        sources = rng.normal(size=(2, 1, 2, 200))
-        sources[:, :, 1] *= 1000.0  # a loud row must not dominate
-        signal = mb.frequency_mean_signal(sources)
-        z = (sources - sources.mean(-1, keepdims=True)) / sources.std(-1, keepdims=True)
-        np.testing.assert_allclose(signal, z.mean(axis=2), atol=1e-10)
+        sources = rng.normal(size=(3, 1, 2, 200)) + rng.normal(size=(1, 2, 200))
+        shifts = np.array([0, 17, 120])
+        ours, starts = mb.windowed_isc(sources, 40, 40, shifts)
+        rolled = np.stack([np.roll(x, k, axis=-1) for x, k in zip(sources, shifts)])
+        expected = np.stack(
+            [projected_isc(rolled[..., s : s + 40]) for s in starts], axis=-1
+        )
+        np.testing.assert_allclose(ours, expected, atol=1e-10)
 
 
 class TestMetricContext:
@@ -291,6 +299,7 @@ class TestMetricContext:
             window_mask=times >= 0,
             bin_width=20,
             paired=paired,
+            isc_window=(100, 50),
         )
 
     def test_locked_response_beats_its_shift_null(self):
@@ -327,6 +336,21 @@ class TestMetricContext:
         observed = self._context(sources, np.arange(20, 380, 30), paired=False)()
         assert "onset_contrast" not in observed and "whole_contrast" not in observed
         assert observed["isc__joined"].shape == (1,)
+        _metrics, isc_time = self._context(
+            sources, np.arange(20, 380, 30), paired=False
+        ).evaluate()
+        assert set(isc_time) == {"Placebo", "Psilocybin", "joined"}
+        from src.analysis.corrca import projected_isc
+
+        pooled = np.concatenate(
+            [sources["Placebo"], sources["Psilocybin"][..., :400]]
+        )  # both cut to the shorter timeline
+        np.testing.assert_allclose(
+            observed["isc__joined"], projected_isc(pooled), atol=1e-10
+        )
+        np.testing.assert_allclose(
+            isc_time["joined"][:, 1], projected_isc(pooled[..., 50:150]), atol=1e-10
+        )
 
     def test_draw_shifts_bounds(self):
         shifts = mb.draw_shifts(50, {"A": 3, "B": 2}, 100, 10, np.random.default_rng(1))
@@ -334,3 +358,61 @@ class TestMetricContext:
         assert all((s >= 10).all() and (s <= 90).all() for s in shifts.values())
         with pytest.raises(ValueError):
             mb.draw_shifts(5, {"A": 2}, 10, 6, np.random.default_rng(1))
+
+
+class TestSwapNull:
+    def test_swap_isc_equals_isc_of_the_relabelled_groups(self):
+        from src.analysis.corrca import projected_isc
+
+        rng = np.random.default_rng(3)
+        first, second = rng.normal(size=(2, 5, 2, 3, 40)) + 0.3
+        flips, _ = mb.swap_flips(5)
+        isc1, isc2 = mb.SwapIsc(first, second)(flips)
+        for m in (0, 6, 19, 31):
+            f = flips[m][:, None, None, None]
+            a, b = np.where(f, second, first), np.where(f, first, second)
+            np.testing.assert_allclose(isc1[m], projected_isc(a), atol=1e-10)
+            np.testing.assert_allclose(isc2[m], projected_isc(b), atol=1e-10)
+
+    def test_map_null_equals_map_energy_of_the_relabelled_maps(self):
+        from src.analysis import pick_comparison as pc
+
+        rng = np.random.default_rng(4)
+        first, second = rng.normal(size=(2, 6, 2, 4, 7))
+        first += 0.5
+        flips, exact = mb.swap_flips(6)
+        assert exact and flips.shape == (64, 6) and not flips[0].any()
+        null = mb.swap_map_null(first, second, flips)
+        for m in (0, 9, 63):
+            f = flips[m][:, None, None, None]
+            a, b = np.where(f, second, first), np.where(f, first, second)
+            np.testing.assert_allclose(
+                null["contrast"][m], pc.map_energy(a, b, "separation")
+            )
+            np.testing.assert_allclose(
+                null["snr_difference"][m],
+                pc.map_energy(a, a, "snr") - pc.map_energy(b, b, "snr"),
+            )
+
+    def test_context_swap_null_row_zero_is_the_observed(self):
+        rng = np.random.default_rng(5)
+        sources = {c: rng.normal(size=(4, 1, 3, 600)) for c in ("A", "B")}
+        context = TestMetricContext()._context(sources, np.arange(50, 550, 25))
+        observed = context()
+        null = context.swap_null(mb.swap_flips(4)[0])
+        for metric in ("onset_contrast", "whole_contrast"):
+            np.testing.assert_allclose(null[metric][0], observed[metric])
+        np.testing.assert_allclose(
+            null["isc_difference"][0], observed["isc__A"] - observed["isc__B"]
+        )
+        table = mb.swap_null_table(null, exact=True)
+        assert (table["p"] >= 1 / 16).all() and (table["p"] <= 1).all()
+
+    def test_unpaired_context_refuses(self):
+        rng = np.random.default_rng(6)
+        sources = {c: rng.normal(size=(4, 1, 3, 600)) for c in ("A", "B")}
+        context = TestMetricContext()._context(
+            sources, np.arange(50, 550, 25), paired=False
+        )
+        with pytest.raises(ValueError, match="paired"):
+            context.swap_null(mb.swap_flips(4)[0])

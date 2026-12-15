@@ -1477,6 +1477,8 @@ def plot_shift_null(
     save_path: Optional[Path] = None,
     component_prefix: str = COMPONENT_PREFIX,
     bins: int = 30,
+    description: str = "CorrCA against fits on circularly shifted recordings",
+    legend_labels: tuple[str, str] = ("shifted fits", "this fit"),
 ):
     """The fit's value of every metric against the fits on shifted recordings.
 
@@ -1538,13 +1540,17 @@ def plot_shift_null(
     ]
     fig.legend(
         handles,
-        [f"shifted fits (n = {n_surrogates})", "null 95th percentile", "this fit"],
+        [
+            f"{legend_labels[0]} (n = {n_surrogates})",
+            "null 95th percentile",
+            legend_labels[1],
+        ],
         loc="outside lower center",
         ncol=3,
         frameon=False,
         fontsize=9,
     )
-    title = f"{label}: CorrCA against fits on circularly shifted recordings"
+    title = f"{label}: {description}"
     if alignment_note:
         title += f"\n{alignment_note}"
     fig.suptitle(title, fontsize=10)

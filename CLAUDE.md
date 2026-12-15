@@ -45,9 +45,15 @@ continuous, each tested at 40 Hz for Placebo > 0 (Placebo sign flips) and Pl > P
 `scripts/run_music_beats_assr_component.py`, `src/analysis/music_beats_assr_component.py`)
 applies one ASSR CorrCA filter (CC 1 by default; `tracks`, `separate`, `placebo_fit`,
 `placebo_fit_all` stores) unchanged to the music recordings and reads it around the
-annotated music events (PSYTRANCE kicks, CLASSIC beats): event-locked baseline-normalised
-TF maps, the component's ISC on the music (whole map and per frequency), and its forward
-pattern on the music data beside the ASSR filter and pattern.
+annotated music events (PSYTRANCE kicks, CLASSIC beats; epoch and baseline defaults per
+piece in `EPOCH_DEFAULTS`): event-locked baseline-normalised TF maps; onset and
+whole-recording TF energies (SNR per condition and pooled, Pl − Ps) and the CorrCA ISC,
+each against a fixed-filter time-shift null (every recording circularly shifted); on a
+paired run, stage 09's condition-swap null (all 2^P relabellings) for the Pl − Ps
+energies and the conditions' SNR and ISC differences; the CorrCA ISC over time (sliding
+windows) with the shift null's band; and the forward pattern on the music data beside the ASSR
+filter and pattern. Placebo-only (`--conditions Placebo --cohort all`) and paired
+Placebo-Psilocybin runs.
 
 ## Environment
 

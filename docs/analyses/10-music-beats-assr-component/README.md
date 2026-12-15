@@ -47,34 +47,157 @@ bass notes), `beat` (CLASSIC) or `section`. The default is each piece's alignmen
 events: kicks for PSYTRANCE, beats for CLASSIC. Doubtful labels are dropped unless
 `--keep_uncertain` is given. `--min_gap_s` thins events that are too close.
 
-Around each event a `[-pre_s, post_s)` trial is cut (0.2 s and 0.4 s by default). Each
-trial is normalised the stage-06b way (`assr_trials.baseline_normalise`): its own
-pre-event mean is subtracted and it is divided by the pre-event SD pooled over the
-recording's trials. The median over trials is kept. The map is in units of the
-pre-event SD.
+Around each event a `[-pre_s, post_s)` trial is cut. Each trial is normalised the
+stage-06b way (`assr_trials.baseline_normalise`): the mean of its baseline window is
+subtracted and it is divided by the baseline SD pooled over the recording's trials.
+The median over trials is kept. The map is in units of the baseline SD.
 
-### Caveat: a periodic event has no silent baseline
+The baseline window stops short of the onset. The defaults depend on the piece
+(`EPOCH_DEFAULTS`):
 
-The kicks come every ~411 ms. With the default epoch, the pre-event window
-(−0.2…0 s) is the second half of the previous kick's response. So the map shows how
-the component's power moves *within one beat cycle*, relative to its late phase. It
-is not a response measured over silence, as the ASSR's is. The same holds for any
-event spacing shorter than about `pre_s + post_s`.
+| Piece | Events | Spacing | Epoch | Baseline |
+|---|---|---|---|---|
+| PSYTRANCE | kick (or bass) | kick and bass alternate ~205 ms apart | −50…150 ms | −50…−20 ms |
+| CLASSIC | beat | ≥ ~0.8 s (median 860 ms) | −250…530 ms | −250…−50 ms |
 
-Overlapping trials are allowed: each kick is its own trial, even when its window
-reaches into the next kick's. `--baseline=-0.2:-0.15` moves the reference to the
-earliest part of the window. Classical beats are expressively timed, so their cycle
-smears out across trials.
+`--pre_s`, `--post_s` and `--baseline` override them for every piece of a run. Each
+epoch and baseline gets its own result files and plot directory
+(`epoch_-50_150ms__baseline_-50_-20ms`), so variants never overwrite each other.
 
-The wavelet time resolution matters too: a 5-cycle wavelet at 10 Hz spans ~0.5 s,
-longer than one kick period. Low-frequency rows of the map are smoothed across
-several beats. At 40 Hz the wavelet spans ~0.1 s.
+### Caveat: the wavelet blurs time by ~80 ms
+
+The music store was built with `n_cycles = f / 2`, so every frequency row has the
+same time spread: σ_t = n / (2π f) ≈ 80 ms. Power at a frame is a Gaussian-weighted
+average over roughly ±160 ms around it. Three consequences:
+
+- A baseline ending 20 or 50 ms before the onset still carries most of the event's
+  own power: at −50 ms the Gaussian weight of the onset is ~0.8. The baseline
+  subtracts part of the response it is meant to reference.
+- The kick-and-bass spacing (~205 ms) is close to the kernel's width. Each 200-ms
+  epoch blends the event, the previous one and the next one, and the map
+  shows a smooth modulation over the beat cycle, not a sharp response.
+- The classical beats are far enough apart for −250 ms to be ~3σ before the onset,
+  but the last 50–100 ms of their baseline window is not free of the event either.
+
+A sharper look at the beats would need a music wavelet store with fewer cycles (for
+example 5 cycles at 40 Hz, σ_t ≈ 20 ms), at the cost of frequency resolution.
+
+### How to study the baseline
+
+- **Fix it beforehand.** Choosing the window that gives the strongest map or the
+  smallest p is a selection step the shift null does not pay for. Pick a window on
+  timing grounds and keep it.
+- **Compare a few windows as a robustness check.** Run them side by side
+  (`--baseline=-0.05:-0.03`, `-0.05:-0.02`, `-0.05:0` for PSYTRANCE; `-0.25:-0.15`,
+  `-0.25:-0.05` for CLASSIC). A real event-locked response keeps its shape and its
+  shift-null z across them. One that appears in only one window is a baseline artefact.
+- **Read the whole-recording metrics beside the onset ones.** The `whole_*` metrics
+  use no baseline at all. If they show synchrony and the onset ones do not, the
+  baseline (or the blur above) is hiding it.
+
+## Metrics
+
+Each metric gives one value per component (`MetricContext`), and every frequency row
+weighs the same.
+
+| Metric | What it reads |
+|---|---|
+| `onset_snr__<c>` | onset maps of condition *c* over the post-event window (`--stimulus_interval`, default `0:post_s`): the energy (mean moderated t², as in stage 09) of the one-sample t against 0 |
+| `onset_snr__joined` | the same, every recording of both conditions pooled |
+| `onset_contrast` | the same, of the paired Placebo − Psilocybin t (paired cohort only) |
+| `whole_snr__<c>`, `whole_snr__joined`, `whole_contrast` | the same three on the whole recording's binned maps (`--whole_bin_s`, default 0.2 s), with no events and no baseline |
+| `isc__<c>`, `isc__joined` | the group ISC as CorrCA measures it: between- over within-recording covariance, every frequency and frame a sample |
+
+The rows of a whole-recording map are z-scored along time. A bin's mean across
+listeners therefore differs from 0 only when they share that moment of the music.
+`whole_snr` is a synchrony measure, and `whole_contrast` asks whether the two
+conditions differ at the same moments. Both conditions are cut to the shorter
+timeline, so a frame is the same moment of the music in each.
+
+Energies are unsigned: a response or difference in either direction counts.
+
+## The time-shift null
+
+The question is whether the filter's output is locked to the music, to its events
+and across listeners, or whether any filter on any data would give such values.
+`--shift_null N` (default 200) keeps the **same filter on the same data** and
+circularly shifts each recording by its own random lag, at least `--shift_null_min_s`
+(2 s) from either end. Every metric is then recomputed.
+
+- A shift destroys the alignment with the events and across listeners, nothing else.
+  Each recording keeps its spectrum and its own dynamics.
+- It differs from 06b's shift null, which refits CorrCA on shifted recordings to ask
+  whether the decomposition finds synchrony by chance. Here the filter comes from the
+  ASSR and is never refitted, so only the data's alignment is tested.
+- `p = (1 + #null ≥ observed) / (1 + N)`, one-sided; with N = 200 it cannot go below
+  0.005. The `best` column of the table and figure is the largest value over the
+  components; it matters only with several `--components`.
+- **The beat is periodic.** A shifted recording still holds kicks, just at a random
+  phase of the 411-ms cycle. A surrogate whose shifts happen to share a phase partly
+  realigns the events. Each surrogate's phase coherence (1 = all recordings shifted by
+  the same phase) is stored in `__shift_null.npz`, and the mean is in the figure
+  title.
+- **For Placebo − Psilocybin it tests locking, not the condition.** Under the shift
+  null both maps lose their alignment, so `onset_contrast` beating it means the
+  difference is event-locked. Whether the conditions really differ is the
+  condition-swap null's question (below).
+
+`shift_null_isc.png`, `shift_null_contrast.png` and `shift_null_snr.png` hold one
+metric family each. Each row is one analysis (onset, whole recording), with the
+conditions and their pooled `joined` side by side on a shared x-axis.
+
+## The condition-swap null
+
+The question is whether Placebo and Psilocybin differ, not whether either is locked.
+On a paired cohort with both conditions (`--no_swap_null` skips it), stage 09's
+relabelling applies: if the drug changes nothing, a participant's two recordings are
+exchangeable, so every pattern of swapped participants is an equally likely labelling.
+The condition metrics are recomputed under all `2^P` patterns (exact up to 17
+participants; `--n_swaps N` draws N instead). The observed labelling is one of them,
+so `p ≥ 1 / 2^P`.
+
+| Metric | Read |
+|---|---|
+| `onset_contrast`, `whole_contrast` | the TF energy of the paired Placebo − Psilocybin t, one-sided (larger than the relabellings) |
+| `onset_snr_difference`, `whole_snr_difference` | Placebo's SNR energy minus Psilocybin's, two-sided |
+| `isc_difference` | Placebo's CorrCA ISC minus Psilocybin's, two-sided |
+
+- The contrast energy is unsigned, so it asks whether the conditions differ in either
+  direction. Swapping everyone gives the same energy, so every value appears twice
+  and the smallest p is `2 / 2^P`.
+- The differences are signed, and swapping everyone negates them, so their null is
+  symmetric around 0. A signed difference with no expected direction is read
+  two-sided: `p = mean(|null| ≥ |observed|)`.
+- The filter is fixed and the timeline shared, so a relabelling moves each
+  participant's maps and recordings between the groups and changes nothing else. The
+  map nulls are one matrix product per block of relabellings
+  (`swap_map_null`). The ISC null follows exactly from the `(P, P)` inner products of
+  the participants' Psilocybin − Placebo recordings (`SwapIsc`).
+- No selection happens in this stage (filter, epoch and window are fixed), so,
+  unlike stage 09, there is no pick to redo under each relabelling.
+
+`swap_null.png` puts the paired-t energies in the left column and the differences
+in the right, one row per analysis (onset, whole recording, ISC). Each panel has its
+own x-axis, because the two columns measure different things.
+
+The two variants are separate runs:
+
+- **Placebo-Psilocybin:** `--conditions Placebo Psilocybin --cohort paired`, the
+  default. Metrics per condition, pooled, and the contrasts.
+- **Placebo only:** `--conditions Placebo --cohort all`. Every valid Placebo
+  recording, Placebo metrics only.
 
 ## Synchrony
 
 Within a condition every recording shares the music's clock, so the component's
 power can be correlated across listeners frame by frame.
 
+- **Over time** (`isc_time.png`, `__isc_time.csv`): CorrCA's ratio, as in
+  `isc__<c>`, in each sliding window (`--isc_window_s`, default 10 s;
+  `--isc_step_s`, default 1 s), every frequency and frame of the window a sample, per
+  condition and pooled. The projected rows come from z-scored channels and are not
+  z-scored again, as in the fit. The band is the pointwise 2.5–97.5 % of the same
+  shift-null surrogates. Dotted lines mark the PSYTRANCE section boundaries.
 - **Over the whole map** (`condition_isc.png`, `__isc*.csv`): `corrca.condition_isc`
   on the `(P, K, F, T)` projection, every frequency and frame counting as samples.
   This is the stage-06b figure, with the paired Wilcoxon of the leave-one-out ISC
@@ -102,27 +225,36 @@ lives on the scalp during music. A filter is not a topography, but a pattern is
 ## Cohort
 
 `--cohort paired` (default) keeps only the participants recorded in both conditions,
-so the Psilocybin − Placebo difference map and the ISC test are paired. `--cohort
-all` reads every recording of each condition. The difference map is then a difference
-of group means, and no ISC test is run. `--conditions Placebo` runs Placebo alone.
+so the Psilocybin − Placebo difference map, the contrast metrics and the ISC test are
+paired. `--cohort all` reads every recording of each condition; there is then no
+contrast and no ISC test. `--conditions Placebo --cohort all` is the Placebo-only
+variant.
 
 ## Outputs
 
-    results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<events>[__<baseline>]
+    results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<events>__<epoch>
         __values.csv                 # each map's mean over --stimulus_interval, per frequency
+        __metrics.csv                # the observed metrics
+        __shift_null.csv, __shift_null.npz   # every metric against its null; shifts,
+                                             # null draws, phase coherence
+        __swap_null.csv, __swap_null.npz     # paired runs: relabellings, null draws
+        __isc_time.csv               # ISC over time, with the null band
         __isc.csv, __isc_participants.csv, __isc_tests.csv
         __isc_frequency.csv, __isc_frequency_participants.csv
         __maps.npz                   # onset maps, participants, trial counts,
                                      # filters, ASSR and music patterns
-    plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/<events>/[<baseline>/]
+    plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/<events>/<epoch>/
         condition_mean_tf_maps_onset.png, participants/onset_*.png,
+        shift_null_isc.png, shift_null_contrast.png, shift_null_snr.png,
+        swap_null.png, isc_time.png,
         condition_isc.png, frequency_isc.png, topomaps_CC<k>.png
+
+`<epoch>` is, e.g., `epoch_-50_150ms__baseline_-50_-20ms`.
 
 ## Next steps
 
 Planned, not yet built:
 
-- tests of the event-locked response at 40 Hz (Placebo > 0, Placebo vs Psilocybin);
 - the binary ASSR-mask reference beside the component;
 - the mixes of stage 09 applied to the music;
-- an event-shuffled null: random frames in place of the events.
+- a music wavelet store with fewer cycles, for a sharper view of the beats.
