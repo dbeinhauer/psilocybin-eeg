@@ -21,6 +21,7 @@ EGI, Placebo/Psilocybin × CLASSIC/PSYTRANCE) and the **ASSR** dataset (annotate
 | `time_alignment.ipynb` | Check the TAG time alignment the job wrote (music dataset, both conditions per piece) |
 | `tag_inversion_inspection.ipynb` | Excluded TAGs that are the music upside down: PSI036 B PSYTRANCE in depth, then every recording excluded only for `bad_music` tried as recorded and flipped |
 | `music_label_alignment.ipynb` | Place the hand-labelled music events (beats, kicks, sections; `data/events/psilo_music/events_<MusicType>.csv`) on each label's time base via the TAG channel, and inspect the fit (`src/preprocessing/music_labels.py`) |
+| `music_annotation_statistics.ipynb` | The music events themselves: counts, flags and remarks, repeated stretches, intervals within each kind, and the smallest interval between every pair of kinds (the epoch length an event-locked analysis can afford) |
 | `stimulus_alignment.ipynb` | Run and verify two-stage stimulus alignment (ASSR dataset, `fam+` markers) |
 | `assr_data_inspection.ipynb` | Inspect ASSR annotation labels, counts, and stimulus-onset timing |
 | `assr_annotation_discrepancy.ipynb` | Diagnose why the MNE-read `fam+` markers disagree with the `.evt` event exports |
@@ -80,6 +81,23 @@ exclusion lines removed and the alignment and wavelet store rerun.
 
 > Parameters: `RECORDING`, `MUSIC_TYPE`, `REFERENCE` (Part 1), `SAME_SHIFT_MS`,
 > `MAX_RESIDUAL_MS` (Part 2).
+
+### `music_annotation_statistics.ipynb` — The music events and their spacing
+
+Read-only statistics of the hand-labelled music events, on the store clock the
+analyses read (`ml.load_music_events`) or the label files' own clock. Per kind
+(`kick`, `bass`, `section`, `beat`): counts, accents, doubtful events, the label
+remarks, and recurring label texts (a copied stretch of annotation). The
+inter-onset intervals within each kind, over the piece and as a distribution. Then,
+for every pair of kinds, the distance from each reference event to the nearest
+other event before and after it (minimum, 1st/5th percentile, median, frames), the
+closest pairs behind each minimum, the peri-event lag histograms, and how a given
+epoch `[-PRE_S, POST_S)` overlaps the neighbours. The pairwise table is written to
+`data/events/psilo_music/event_intervals.csv` (counts, the intervals within each kind
+and to every other kind) for later analyses to read.
+
+> Parameters: `MUSIC_TYPES`, `CLOCK`, `DROP_DOUBTFUL`, `COINCIDENT_MS`, `N_CLOSEST`,
+> `LAG_RANGE_S`, `PRE_S`, `POST_S`.
 
 ### `stimulus_alignment.ipynb` — Stimulus alignment (ASSR dataset)
 
