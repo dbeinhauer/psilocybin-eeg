@@ -19,7 +19,9 @@ stage-10 way. For every fit in ``--fits`` and every piece in ``--music_type``:
 2. **Projection.** Every recording read is projected through the filters at every
    bin, and its channel covariance kept for its forward pattern.
 3. **The stage-10 read-out** of the components (``--components``, default every one
-   drawn): the event-locked TF maps around the music events, their TF energies and
+   drawn): the event-locked TF maps around the music events (by default row-centred
+   on an epoch with the event in the middle, or with ``--reference baseline``
+   referenced to a pre-event window, as stage 10 does), their TF energies and
    the whole recording's (SNR per condition and pooled, Placebo − Psilocybin), the
    CorrCA ISC over the whole map, per frequency and in sliding windows.
 4. **The refit time-shift null** (``--shift_null N``). The filters were fitted on the
@@ -51,7 +53,7 @@ Outputs::
         influence/corrca_influence.png, influence/corrca_heldout_isc.png
         <view>/condition_mean_topomaps.png, participants/topomaps_*.png,
             condition_isc.png, frequency_isc.png, isc_time.png,
-            condition_mean_tf_maps_whole.png, topomaps_CC<k>.png
+            condition_mean_tf_maps_whole.png
         <view>/<events>/<epoch>/condition_mean_tf_maps_onset.png,
             participants/onset_*.png, shift_null_{isc,contrast,snr}.png, swap_null.png
 
@@ -60,6 +62,8 @@ Outputs::
 Examples::
 
     python scripts/run_music_beats_corrca.py --fits separate --music_type PSYTRANCE
+
+    python scripts/run_music_beats_corrca.py --fits separate --reference baseline
 
     python scripts/run_music_beats_corrca.py --fits placebo_fit_all \\
         --conditions Placebo --cohort all
@@ -75,6 +79,7 @@ import functools
 import logging
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib
@@ -109,10 +114,20 @@ from scripts.run_corrca_snr_grid import (  # noqa: E402
 from scripts.run_music_beats_assr_component import (  # noqa: E402
     COHORTS,
     MUSIC_TYPES,
+    WHOLE_PANEL_SIZE,
     _epoch,
     _epoch_token,
     _event_kinds,
     _null_figures,
+    add_comparison_arg,
+    add_reference_arg,
+    analysis_views,
+    resolve_reference,
+    epoch_marks,
+    epoch_tag,
+    map_unit,
+    onset_window,
+    view_token,
 )
 from src.analysis import assr_trials as at  # noqa: E402
 from src.analysis import music_beats_assr_component as mb  # noqa: E402
@@ -120,6 +135,7 @@ from src.analysis import music_beats_corrca as mc  # noqa: E402
 from src.analysis.corrca import (  # noqa: E402
     ANCHOR_STRENGTH_FLOOR,
     CorrcaResult,
+    ShiftNull,
     annotate_influence,
     condition_isc,
     fit_corrca_from_covariances,
@@ -250,6 +266,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="paired: only participants with every --conditions entry; all: every "
         "recording of each condition.",
     )
+    add_comparison_arg(music)
     music.add_argument(
         "--event_kinds",
         nargs="+",
@@ -283,13 +300,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=_baseline_interval,
         default=None,
         help="Pre-event window 'lo:hi' s (write --baseline=-0.25:-0.05); default per "
-        "piece (PSYTRANCE -0.05:-0.02, CLASSIC -0.25:-0.05).",
+        "piece (PSYTRANCE -0.05:-0.02, CLASSIC -0.25:-0.05). Selects "
+        "--reference baseline.",
     )
+    add_reference_arg(epoch)
     epoch.add_argument(
         "--stimulus_interval",
         type=_stimulus_interval,
         default=None,
-        help="Post-event window 'lo:hi' s the onset metrics read; default 0:post_s.",
+        help="Window 'lo:hi' s the onset metrics read; default the whole epoch "
+        "(with --reference baseline 0:post_s).",
     )
     epoch.add_argument("--whole_bin_s", type=float, default=0.2)
     epoch.add_argument("--freq_chunk", type=int, default=mb.DEFAULT_FREQ_CHUNK)
@@ -328,6 +348,7 @@ def run(args: argparse.Namespace) -> None:
     """Every requested fit on every requested music type."""
     if args.components is not None and any(k < 1 for k in args.components):
         raise ValueError(f"--components are 1-based; got {args.components}.")
+    resolve_reference(args)
     for name in args.fits:
         for music in args.music_type:
             run_music(args, name, MusicTypeVariants(music))
@@ -497,14 +518,14 @@ def run_music(
     experiment = ExperimentNames.PSILO_MUSIC
     spec = mc.FITS[fit_name]
     variant = _variant(args, fit_name)
-    conditions = at.resolve_conditions(args.conditions)
-    paired = args.cohort == "paired"
+    views = analysis_views(args)
+    read_conditions = {c for conditions, _ in views for c in conditions}
     label = f"{variant} {music_type.value}"
 
     # ---- cohorts: what the fit reads, what is read out, what is loaded --------
     # A one-condition fit's store holds the join it reads: both conditions.
     needed = sorted(
-        set(conditions)
+        read_conditions
         | (
             {spec.condition}
             if spec.condition and not args.store_components
@@ -531,9 +552,14 @@ def run_music(
             raise ValueError(f"{music_type.value}: the conditions' stores differ.")
     available = {c: wavelet_sets[c].participants for c in needed}
     layout = mc.fit_layout(spec, available, args.n_subjects)
-    participants = mb.cohort(
-        {c: available[c] for c in conditions}, paired=paired, n_subjects=args.n_subjects
-    )
+    view_participants = [
+        mb.cohort(
+            {c: available[c] for c in conditions},
+            paired=cohort == "paired",
+            n_subjects=args.n_subjects,
+        )
+        for conditions, cohort in views
+    ]
     store = (
         mc.store_layout(spec, layout, available, args.n_subjects)
         if args.store_components
@@ -541,7 +567,7 @@ def run_music(
     )
     loaded = {
         c: sorted(
-            set(participants.get(c, []))
+            {p for vp in view_participants for p in vp.get(c, [])}
             | {p for rc, p in [*layout.recordings, *store.recordings] if rc == c}
         )
         for c in needed
@@ -559,8 +585,11 @@ def run_music(
     _logger.info(
         f"[{label}] fit on {len(layout.subjects)} subject(s) "
         f"({', '.join(sorted(set(layout.participants)))}); read "
-        + ", ".join(f"{c} {len(ps)}" for c, ps in participants.items())
-        + f" ({args.cohort}); {n_times} frames ({n_times / sfreq:.0f} s; shortest "
+        + "; ".join(
+            f"{view_token(*v)}: " + ", ".join(f"{c} {len(ps)}" for c, ps in vp.items())
+            for v, vp in zip(views, view_participants)
+        )
+        + f"; {n_times} frames ({n_times / sfreq:.0f} s; shortest "
         f"recording {min(lengths)})"
     )
 
@@ -617,8 +646,6 @@ def run_music(
             f"the fit has {n_components} components; asked for {components}."
         )
     comp_ranks = [k - 1 for k in components]
-    comp_index = list(range(len(components)))
-    comp_names = [f"{COMPONENT_PREFIX} {k}" for k in components]
 
     # ---- 2. projection of every loaded recording -----------------------------
     sources, rec_cov = {}, {}
@@ -660,22 +687,145 @@ def run_music(
         f"{np.round(model.isc, 4).tolist()})"
     )
 
-    # ---- 3. the read-out: events, maps, metrics ------------------------------
+    # ---- 3. the refit shift null's surrogate fits, shared by every view ------
+    shifts, refits = None, None
+    if args.shift_null > 0:
+        shifts = mb.draw_shifts(
+            args.shift_null,
+            {c: len(ps) for c, ps in loaded.items()},
+            n_times,
+            int(round(args.shift_null_min_s * sfreq)),
+            np.random.default_rng(args.shift_null_seed),
+        )
+        refits = shift_null_fits(
+            fit_src,
+            mc.fit_shifts(shifts, loaded, layout),
+            segments=mc.fit_segments(layout, n_times),
+        )
+        _logger.info(
+            f"[{label}] refit shift null: {refits.n_surrogates} surrogate fit(s), "
+            f"mean ISC of their CC 1 {refits.isc[:, 0].mean():.4f} (the fit's "
+            f"{model.isc[0]:.4f})"
+        )
+    del fit_src
+
+    fitted_state = _Fitted(
+        fit_name=fit_name,
+        spec=spec,
+        variant=variant,
+        label=label,
+        model=model,
+        alignment_note=alignment_note,
+        components=components,
+        comp_ranks=comp_ranks,
+        n_times=n_times,
+        freqs=freqs,
+        sfreq=sfreq,
+        channels=channels,
+        results_dir=results_dir,
+        fit_prefix=fit_prefix,
+        sources=sources,
+        rec_cov=rec_cov,
+        loaded=loaded,
+        shifts=shifts,
+        refits=refits,
+    )
+    for (conditions, cohort), participants in zip(views, view_participants):
+        _read_view(args, music_type, conditions, cohort, participants, fitted_state)
+
+    if not args.skip_plots:
+        fit_dir = ProjectPaths.analysis_plots_dir(
+            mc.STAGE,
+            f"{spec.label}_{music_type.value}",
+            spectrum=SPECTRUM,
+            analysis_type=variant,
+            n_pca=args.n_pca,
+            root=args.save_dir,
+        )
+        fit_dir.mkdir(parents=True, exist_ok=True)
+        info = _topo_info(channels, sfreq, CoordinateSystems(args.coordinate_system))
+        fit_tag = f"{variant} pca{args.n_pca} on {music_type.value}"
+        _draw_fit(model, influence, info, components, fit_tag, alignment_note, fit_dir)
+        _logger.info(f"fit figures in {fit_dir}")
+
+
+@dataclass(frozen=True)
+class _Fitted:
+    """What every view of one fit on one piece shares: the fit, the projected
+    recordings and the refit shift null's surrogate fits."""
+
+    fit_name: str
+    spec: mc.FitSpec
+    variant: str
+    label: str
+    model: CorrcaResult
+    alignment_note: str
+    components: list[int]
+    comp_ranks: list[int]
+    n_times: int
+    freqs: np.ndarray
+    sfreq: float
+    channels: list[str]
+    results_dir: Path
+    fit_prefix: str
+    sources: dict[str, np.ndarray]
+    rec_cov: dict[str, np.ndarray]
+    loaded: dict[str, list[str]]
+    shifts: dict[str, np.ndarray] | None
+    refits: ShiftNull | None
+
+
+def _read_view(
+    args: argparse.Namespace,
+    music_type: MusicTypeVariants,
+    conditions: list[str],
+    cohort: str,
+    participants: dict[str, list[str]],
+    fitted: _Fitted,
+) -> None:
+    """One view of a fit: the read-out, the nulls, the tables and the figures."""
+    experiment = ExperimentNames.PSILO_MUSIC
+    paired = cohort == "paired"
+    fit_name, spec, variant = fitted.fit_name, fitted.spec, fitted.variant
+    model, alignment_note = fitted.model, fitted.alignment_note
+    components, comp_ranks = fitted.components, fitted.comp_ranks
+    n_components = model.n_components
+    comp_index = list(range(len(components)))
+    comp_names = [f"{COMPONENT_PREFIX} {k}" for k in components]
+    n_times, freqs, sfreq = fitted.n_times, fitted.freqs, fitted.sfreq
+    channels, results_dir = fitted.channels, fitted.results_dir
+    fit_prefix, sources, rec_cov = fitted.fit_prefix, fitted.sources, fitted.rec_cov
+    loaded, shifts, refits = fitted.loaded, fitted.shifts, fitted.refits
+    view = view_token(conditions, cohort)
+    label = f"{fitted.label} {view}"
+    in_sample = ""
+    if spec.condition and len(conditions) > 1:
+        # A one-condition fit: its own condition's recordings are in-sample.
+        others = ", ".join(c for c in conditions if c != spec.condition)
+        in_sample = (
+            f"; fitted on {spec.condition} only ({spec.condition} in-sample, "
+            f"{others} out-of-sample)"
+        )
+        _logger.info(
+            f"[{label}] the {fit_name} fit saw only {spec.condition}: the "
+            f"{' − '.join(conditions)} comparison is descriptive, the fit's own "
+            "condition favoured by its in-sample fit."
+        )
+
+    # ---- the read-out: events, maps, metrics -----------------------------------
     kinds = _event_kinds(args, music_type)
     events_token = "+".join(k.value for k in kinds)
     pre_s, post_s, baseline = _epoch(args, music_type)
     token = _epoch_token(pre_s, post_s, baseline)
-    view = f"{'-'.join(conditions)}_{args.cohort}"
     pre, post = mb.epoch_samples(pre_s, post_s, sfreq)
     epoch_times = at.epoch_time_base(pre, post, sfreq)
-    window = args.stimulus_interval or (0.0, post_s)
+    window = onset_window(args, pre_s, post_s, baseline)
     window_mask = (epoch_times >= window[0] - 1e-9) & (epoch_times < window[1] - 1e-9)
     if not window_mask.any():
         raise ValueError(f"--stimulus_interval {window} holds no epoch sample.")
     tag = (
         f"{variant} pca{args.n_pca} on {music_type.value}, {events_token} "
-        f"(−{pre_s * 1000:g}…{post_s * 1000:g} ms, baseline "
-        f"{baseline[0] * 1000:g}…{baseline[1] * 1000:g} ms)"
+        f"({epoch_tag(pre_s, post_s, baseline)}){in_sample}"
     )
     onsets = {}
     for c in conditions:
@@ -703,7 +853,9 @@ def run_music(
         conditions=conditions,
         pre=pre,
         post=post,
-        baseline_mask=baseline_window(epoch_times, baseline),
+        baseline_mask=(
+            None if baseline is None else baseline_window(epoch_times, baseline)
+        ),
         window_mask=window_mask,
         bin_width=max(1, int(round(args.whole_bin_s * sfreq))),
         paired=paired,
@@ -711,6 +863,7 @@ def run_music(
             int(round(args.isc_window_s * sfreq)),
             max(1, int(round(args.isc_step_s * sfreq))),
         ),
+        reference=args.reference,
     )
     picked = np.eye(n_components)[:, comp_ranks]
     context = make_context(
@@ -728,26 +881,8 @@ def run_music(
 
     # ---- 4. the refit shift null ---------------------------------------------
     window_centres = (context.isc_starts + context.isc_width / 2) / sfreq
-    null, null_isc_time, shifts, coherence = None, None, None, None
-    if args.shift_null > 0:
-        shifts = mb.draw_shifts(
-            args.shift_null,
-            {c: len(ps) for c, ps in loaded.items()},
-            n_times,
-            int(round(args.shift_null_min_s * sfreq)),
-            np.random.default_rng(args.shift_null_seed),
-        )
-        refits = shift_null_fits(
-            fit_src,
-            mc.fit_shifts(shifts, loaded, layout),
-            segments=mc.fit_segments(layout, n_times),
-        )
-        del fit_src
-        _logger.info(
-            f"[{label}] refit shift null: {refits.n_surrogates} surrogate fit(s), "
-            f"mean ISC of their CC 1 {refits.isc[:, 0].mean():.4f} (the fit's "
-            f"{model.isc[0]:.4f})"
-        )
+    null, null_isc_time, coherence = None, None, None
+    if refits is not None:
         read_shifts = {c: shifts[c][:, read_rows[c]] for c in conditions}
         null, null_isc_time = mc.refit_null_metrics(
             read_all, refits, read_shifts, comp_ranks, make_context
@@ -761,8 +896,6 @@ def run_music(
             f"[{label}] phase coherence of the shifts against the "
             f"{period / sfreq * 1000:.0f} ms event period: mean {coherence.mean():.2f}"
         )
-    else:
-        del fit_src
 
     # ---- 5. the condition-swap null -------------------------------------------
     swap, swap_exact, flips = None, False, None
@@ -813,7 +946,7 @@ def run_music(
         for c in conditions
     }
     binned = context.binned
-    del sources, read_all
+    del read_all
 
     # ---- results --------------------------------------------------------------
     prefix = f"{fit_prefix}__{view}__{events_token}__{token}"
@@ -900,7 +1033,9 @@ def run_music(
         conditions=np.asarray(conditions),
         freqs=freqs,
         epoch_times=epoch_times,
-        baseline=np.asarray(baseline),
+        reference=np.asarray(args.reference),
+        baseline=np.asarray(baseline if baseline is not None else [], dtype=float),
+        window=np.asarray(window),
         filters=model.filters[:, comp_ranks].T,
         fit_patterns=model.patterns[comp_ranks],
         channel_names=np.asarray(channels),
@@ -942,7 +1077,6 @@ def run_music(
     sections = [t for t in sections if t <= n_times / sfreq]
     fit_tag = f"{variant} pca{args.n_pca} on {music_type.value}"
 
-    _draw_fit(model, influence, info, components, fit_tag, alignment_note, fit_dir)
     _draw_view(
         args,
         model,
@@ -1024,7 +1158,7 @@ def run_music(
             save_path=epoch_dir / "swap_null.png",
         )
         plt.close("all")
-    _logger.info(f"figures in {fit_dir}")
+    _logger.info(f"figures in {view_dir}")
 
 
 # ---------------------------------------------------------------------------
@@ -1330,32 +1464,10 @@ def _draw_view(
         alignment_note=alignment_note,
         component_prefix=COMPONENT_PREFIX,
         component_names=[f"{COMPONENT_PREFIX} {k}" for k in components],
+        panel_size=WHOLE_PANEL_SIZE,
         save_path=view_dir / "condition_mean_tf_maps_whole.png",
     )
     plt.close("all")
-
-    for i, k in enumerate(components):
-        stack = [model.filters[:, k - 1], model.patterns[k - 1]] + [
-            cond_patterns[c][k - 1] for c in conditions
-        ]
-        panels = ["filter", "fit pattern"] + [f"pattern\n{c}" for c in conditions]
-        maps_k = np.vstack(stack)
-        r = mb.pattern_correlation(
-            maps_k, np.repeat(model.patterns[k - 1][None], len(stack), axis=0)
-        )
-        plot_shared_topomaps(
-            maps_k,
-            r,
-            info,
-            n_channels,
-            range(len(stack)),
-            label=f"{COMPONENT_PREFIX} {k}, {tag}",
-            title="Filter and forward patterns (every bin)",
-            panel_names=panels,
-            value_label="r(fit pattern)",
-            save_path=view_dir / f"topomaps_{COMPONENT_PREFIX}{k}.png",
-        )
-        plt.close("all")
 
 
 def _draw_epoch(
@@ -1366,7 +1478,7 @@ def _draw_epoch(
     n_trials: dict[str, int],
     freqs: np.ndarray,
     epoch_times: np.ndarray,
-    baseline: tuple[float, float],
+    baseline: tuple[float, float] | None,
     comp_index: list[int],
     comp_names: list[str],
     tag: str,
@@ -1381,11 +1493,12 @@ def _draw_epoch(
         "alignment_note": alignment_note,
         "component_prefix": COMPONENT_PREFIX,
         "component_names": comp_names,
+        "unit": map_unit(baseline),
     }
     stacked, rows_participants, rows_conditions = mb.stack_conditions(
         maps, participants, conditions
     )
-    marks = [baseline[0], baseline[1], 0.0]
+    marks = epoch_marks(baseline)
     plot_condition_mean_tf_maps(
         stacked,
         rows_participants,

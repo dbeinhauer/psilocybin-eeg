@@ -46,14 +46,23 @@ continuous, each tested at 40 Hz for Placebo > 0 (Placebo sign flips) and Pl > P
 applies one ASSR CorrCA filter (CC 1 by default; `tracks`, `separate`, `placebo_fit`,
 `placebo_fit_all` stores) unchanged to the music recordings and reads it around the
 annotated music events (PSYTRANCE kicks, CLASSIC beats; epoch and baseline defaults per
-piece in `EPOCH_DEFAULTS`): event-locked baseline-normalised TF maps; onset and
+piece in `CENTRED_EPOCH_DEFAULTS` / `EPOCH_DEFAULTS`): event-locked TF maps, by
+default (`--reference centred`, stages 10 and 11) the mean over beats on an epoch with
+the beat in the middle, each frequency row minus its epoch mean over its
+whole-recording SD, or with `--reference baseline` (or `--baseline`) the pre-event
+baseline-normalised median; onset and
 whole-recording TF energies (SNR per condition and pooled, Pl − Ps) and the CorrCA ISC,
 each against a fixed-filter time-shift null (every recording circularly shifted); on a
 paired run, stage 09's condition-swap null (10,000 relabellings, all 2^P when fewer) for the Pl − Ps
 energies and the conditions' SNR and ISC differences; the CorrCA ISC over time (sliding
 windows) with the shift null's band; and the forward pattern on the music data beside the ASSR
 filter and pattern. Placebo-only (`--conditions Placebo --cohort all`) and paired
-Placebo-Psilocybin runs. Stage 11 (`11-music-beats-corrca`,
+Placebo-Psilocybin runs; every run of stages 10 and 11 also reads the paired
+Placebo-Psilocybin view (`COMPARISON_VIEW`, `--no_comparison` skips it), sharing the
+projection (and stage 11's fit and refits) between the views. Stage 10's
+`--music_pca N` applies the filter to the music reduced to its N leading principal
+components (the filter projected onto them; covariance pooled over every recording,
+cached under `results/psilo_music/music_channel_covariance/`). Stage 11 (`11-music-beats-corrca`,
 `scripts/run_music_beats_corrca.py`, `src/analysis/music_beats_corrca.py`) fits CorrCA
 on the music itself (06b's joins: `separate`, `tracks`, `placebo_fit`,
 `placebo_fit_all`, `psilocybin_fit`), streamed a few bins at a time through

@@ -10,6 +10,20 @@ classical beats, ...) the map is cut into trials, each trial normalised by its
 pre-event window (:func:`~src.analysis.assr_trials.baseline_normalise`) and the median
 over trials kept: the stage-06b/09 onset-locked TF map, with music events as onsets.
 
+**References** (:data:`REFERENCES`, :func:`reference_map`). ``baseline`` is the one just
+described. The music has no silent gap before an event, and the wavelet's time spread
+(σ ≈ 80 ms) puts part of the event's own response into a short pre-event window, so
+``centred`` drops the pre-event window: the mean over trials of the component
+power, each frequency row minus its mean over the epoch and over the row's SD over
+the whole recording (linear in the trials, so centring each trial first gives the
+same map). The channels' time z-score makes the recording's mean the zero, but a
+component's variance still depends on its filter and on the recording (``wᵀ R w``):
+the SD puts every recording's map in its own SDs, as the baseline's pooled SD does. the centring removes what the beat-locked passages differ
+from it by (kick passages against breakdowns), leaving only the rise and fall around
+the event. It is meant for an epoch with the event in the middle that spans one
+inter-event cycle (:data:`CENTRED_EPOCH_DEFAULTS`), where the epoch mean is the cycle
+mean.
+
 Besides the maps it computes the component's inter-subject correlation on the music
 (per frequency and over the whole map) and its forward pattern on the music data,
 ``A = R w / (wᵀ R w)``, ``R`` the channel covariance of the z-scored music power. The
@@ -29,6 +43,13 @@ condition-swap null of stage 09 does: under no condition effect a participant's 
 recordings are exchangeable, so every pattern of swapped participants is an equally
 likely relabelling (:meth:`MetricContext.swap_null`; :func:`swap_flips` draws them).
 
+**A music-PCA-restricted filter** (:func:`pca_restricted_filters`). The music data
+reduced to its leading principal components and read through the ASSR filter is the
+filter projected onto that subspace, ``wᵀ(U Uᵀ x) = (U Uᵀ w)ᵀ x``: the part of the
+filter along low-variance music directions is dropped. The basis is the channel
+covariance of every recording of the piece (:func:`pooled_channel_covariance`, both
+conditions, label-blind), so one restricted filter serves every condition and view.
+
 Shapes: projected sources are ``(P, K, F, T)`` (recordings, components, frequencies,
 times), onset maps ``(P, K, F, W)`` with ``W = pre + post`` epoch samples.
 
@@ -37,10 +58,14 @@ Method and caveats: ``docs/analyses/10-music-beats-assr-component/README.md``.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -83,6 +108,17 @@ class EpochDefaults:
 EPOCH_DEFAULTS: dict[MusicTypeVariants, EpochDefaults] = {
     MusicTypeVariants.PSYTRANCE: EpochDefaults(0.05, 0.15, (-0.05, -0.02)),
     MusicTypeVariants.CLASSICAL: EpochDefaults(0.25, 0.53, (-0.25, -0.05)),
+}
+
+#: How an event-locked map is referenced (:func:`reference_map`).
+REFERENCES = ("baseline", "centred")
+
+#: Per piece, ``(pre_s, post_s)`` of the ``centred`` epoch, the event in the middle:
+#: PSYTRANCE one kick period (410.9 ms, to within a sample), CLASSIC half the
+#: shortest gap between beats (~0.8 s) either side.
+CENTRED_EPOCH_DEFAULTS: dict[MusicTypeVariants, tuple[float, float]] = {
+    MusicTypeVariants.PSYTRANCE: (0.205, 0.205),
+    MusicTypeVariants.CLASSICAL: (0.4, 0.4),
 }
 
 
@@ -171,6 +207,9 @@ class ComponentProjection:
     :ivar participants: Participant per row of :attr:`sources`.
     :ivar recording_covariances: ``(P, C, C)`` each recording's channel covariance,
         summed over every frequency and time.
+    :ivar frequency_covariances: ``(P, F, C, C)`` each recording's per-bin channel
+        covariance (summed over times), from which :meth:`subset` rebuilds
+        :attr:`covariances` for any subset of the recordings.
     """
 
     sources: np.ndarray
@@ -178,6 +217,26 @@ class ComponentProjection:
     n_samples: int
     participants: list[str]
     recording_covariances: np.ndarray
+    frequency_covariances: np.ndarray
+
+    def subset(self, participants: Sequence[str]) -> "ComponentProjection":
+        """The projection of *participants* alone, as if only they had been read.
+
+        :raises ValueError: If a participant was not read.
+        """
+        missing = [p for p in participants if p not in self.participants]
+        if missing:
+            raise ValueError(f"not projected: {missing}.")
+        rows = [self.participants.index(p) for p in participants]
+        frequency = self.frequency_covariances[rows]
+        return ComponentProjection(
+            sources=self.sources[rows],
+            covariances=frequency.sum(axis=0),
+            n_samples=self.n_samples // len(self.participants) * len(rows),
+            participants=list(participants),
+            recording_covariances=self.recording_covariances[rows],
+            frequency_covariances=frequency,
+        )
 
 
 def zscored_block(
@@ -245,8 +304,9 @@ def project_components(
     sources = np.empty(
         (len(participants), filters.shape[0], n_freqs, keep), STORE_DTYPE
     )
-    covariances = np.zeros((n_freqs, n_channels, n_channels))
-    recording_covariances = np.zeros((len(participants), n_channels, n_channels))
+    frequency_covariances = np.zeros(
+        (len(participants), n_freqs, n_channels, n_channels)
+    )
     weights = filters.astype(STORE_DTYPE)
     started = time.time()
     for row, participant in enumerate(participants):
@@ -262,20 +322,164 @@ def project_components(
             sources[row, :, lo:hi] = np.tensordot(weights, block, axes=(1, 0))
             for j in range(hi - lo):
                 chan = block[:, j, :]
-                cov = (chan @ chan.T).astype(np.float64)
-                covariances[lo + j] += cov
-                recording_covariances[row] += cov
+                frequency_covariances[row, lo + j] = (chan @ chan.T).astype(np.float64)
         _logger.info(
             f"  {participant} ({row + 1}/{len(participants)}, "
             f"{time.time() - started:.0f}s)"
         )
     return ComponentProjection(
         sources=sources,
-        covariances=covariances,
+        covariances=frequency_covariances.sum(axis=0),
         n_samples=len(participants) * keep,
         participants=participants,
-        recording_covariances=recording_covariances,
+        recording_covariances=frequency_covariances.sum(axis=1),
+        frequency_covariances=frequency_covariances,
     )
+
+
+def recording_channel_covariance(
+    wavelet_set: WaveletSet,
+    participant: str,
+    store_channels: Sequence[str],
+    *,
+    n_times: int | None = None,
+    log_power: bool = False,
+    freq_chunk: int = DEFAULT_FREQ_CHUNK,
+) -> tuple[np.ndarray, int]:
+    """One recording's ``(C, C)`` channel covariance of the z-scored power (the input
+    :func:`project_components` projects), summed over every bin and frame, and the
+    number of samples summed (bins × frames)."""
+    channel_index = store_channel_index(wavelet_set, list(store_channels))
+    array = wavelet_set.open(participant)
+    keep = array.shape[-1] if n_times is None else min(n_times, array.shape[-1])
+    n_channels = len(store_channels)
+    total = np.zeros((n_channels, n_channels))
+    for lo in range(0, wavelet_set.n_freqs, freq_chunk):
+        hi = min(lo + freq_chunk, wavelet_set.n_freqs)
+        block = zscored_block(array, lo, hi, keep, channel_index, log_power)
+        flat = block.reshape(n_channels, -1).astype(np.float64)
+        total += flat @ flat.T
+    return total, wavelet_set.n_freqs * keep
+
+
+def _covariance_cache_path(
+    cache_dir: Path,
+    label: str,
+    participant: str,
+    store_channels: Sequence[str],
+    n_times: int | None,
+    log_power: bool,
+) -> Path:
+    channels = hashlib.sha1("|".join(store_channels).encode()).hexdigest()[:8]
+    frames = "full" if n_times is None else f"t{n_times}"
+    power = "log" if log_power else "raw"
+    return cache_dir / label / f"{participant}__{frames}__{power}__ch{channels}.npz"
+
+
+def pooled_channel_covariance(
+    wavelet_sets: Mapping[str, WaveletSet],
+    participants: Mapping[str, Sequence[str]],
+    store_channels: Sequence[str],
+    *,
+    n_times: int | None = None,
+    log_power: bool = False,
+    freq_chunk: int = DEFAULT_FREQ_CHUNK,
+    cache_dir: Path | None = None,
+) -> tuple[np.ndarray, int]:
+    """The ``(C, C)`` channel covariance of the z-scored power, every recording
+    pooled (a recording weighs by its samples), and the recordings pooled.
+
+    Each recording's covariance is read from *cache_dir* when there, else computed
+    (:func:`recording_channel_covariance`, a full read of the recording) and written
+    there. The cache is keyed by the wavelet label (``<Condition>_<Music>``),
+    participant, frame count, power scale and channel set.
+
+    :param wavelet_sets: Condition → its store.
+    :param participants: Condition → the recordings pooled.
+    :param cache_dir: Where per-recording covariances are kept; ``None`` keeps none.
+    """
+    total, samples, n_recordings = None, 0, 0
+    started = time.time()
+    for condition, names in participants.items():
+        wavelet_set = wavelet_sets[condition]
+        for participant in names:
+            path = None
+            if cache_dir is not None:
+                path = _covariance_cache_path(
+                    cache_dir,
+                    wavelet_set.directory.name,
+                    participant,
+                    store_channels,
+                    n_times,
+                    log_power,
+                )
+            if path is not None and path.exists():
+                with np.load(path) as stored:
+                    cov, n = stored["covariance"], int(stored["n_samples"])
+            else:
+                cov, n = recording_channel_covariance(
+                    wavelet_set,
+                    participant,
+                    store_channels,
+                    n_times=n_times,
+                    log_power=log_power,
+                    freq_chunk=freq_chunk,
+                )
+                if path is not None:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    # A name of its own: jobs on the same piece may write at once.
+                    partial = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.npz")
+                    np.savez(
+                        partial,
+                        covariance=cov,
+                        n_samples=np.asarray(n),
+                        channel_names=np.asarray(list(store_channels)),
+                    )
+                    os.replace(partial, path)
+                _logger.info(
+                    f"  covariance {condition} {participant} "
+                    f"({time.time() - started:.0f}s)"
+                )
+            total = cov if total is None else total + cov
+            samples += n
+            n_recordings += 1
+    if total is None:
+        raise ValueError("no recording to pool.")
+    return total / samples, n_recordings
+
+
+def pca_restricted_filters(
+    filters: np.ndarray, covariance: np.ndarray, n_components: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """*filters* projected onto the leading *n_components* eigenvectors of
+    *covariance*: ``w' = U Uᵀ w``, so ``w'ᵀ x = wᵀ (U Uᵀ x)`` reads the data reduced
+    to those principal components.
+
+    :param filters: ``(K, C)``.
+    :param covariance: ``(C, C)`` the data's channel covariance.
+    :return: ``(K, C)`` restricted filters and ``(K,)`` the correlation of each
+        restricted component with the unrestricted one on data of that covariance,
+        ``sqrt(Σ_{i≤N} λ_i a_i² / Σ_i λ_i a_i²)``, ``a = Uᵀ w`` (1: nothing changes).
+    :raises ValueError: If *n_components* is not in ``[1, C]``.
+    """
+    filters = np.asarray(filters, dtype=np.float64)
+    n_channels = filters.shape[1]
+    if not 1 <= n_components <= n_channels:
+        raise ValueError(
+            f"n_components must lie in [1, {n_channels}]; got {n_components}."
+        )
+    evals, evecs = np.linalg.eigh(np.asarray(covariance, dtype=np.float64))
+    order = np.argsort(evals)[::-1]
+    evals, evecs = np.clip(evals[order], 0.0, None), evecs[:, order]
+    kept = evecs[:, :n_components]
+    restricted = filters @ kept @ kept.T
+    weight = evals * (filters @ evecs) ** 2  # (K, C) each direction's variance share
+    total = weight.sum(axis=1)
+    kept_share = weight[:, :n_components].sum(axis=1)
+    correlation = np.sqrt(
+        np.divide(kept_share, total, out=np.ones_like(total), where=total > 0)
+    )
+    return restricted, correlation
 
 
 def music_patterns(
@@ -317,34 +521,92 @@ def pattern_correlation(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
+def _check_reference(
+    reference: str, baseline_mask: np.ndarray | None, n_samples: int
+) -> None:
+    if reference not in REFERENCES:
+        raise ValueError(f"reference must be one of {REFERENCES}; got {reference!r}.")
+    if reference == "baseline" and np.size(baseline_mask) != n_samples:
+        raise ValueError(
+            f"baseline_mask has {np.size(baseline_mask)} samples; the epoch "
+            f"has {n_samples}."
+        )
+
+
+def recording_scale(sources: np.ndarray) -> np.ndarray:
+    """``(..., 1)`` each row's SD over the whole time axis, the ``centred`` maps'
+    unit; a constant row gets 1. A circular shift leaves it unchanged."""
+    sd = np.asarray(sources, dtype=np.float64).std(axis=-1, keepdims=True)
+    return np.where(sd > 0, sd, 1.0)
+
+
+def reference_map(
+    trials: np.ndarray,
+    reference: str,
+    baseline_mask: np.ndarray | None = None,
+    scale: np.ndarray | None = None,
+) -> np.ndarray:
+    """One event-locked map from its trials, referenced as *reference* says.
+
+    * ``baseline``: every trial through
+      :func:`~src.analysis.assr_trials.baseline_normalise` (its own pre-event mean
+      off, over the pre-event SD pooled across trials), then the median over trials.
+    * ``centred``: the mean over trials, each row minus its mean over the epoch and
+      over *scale*: linear in the trials, the same whichever step comes first. No
+      pre-event window.
+
+    :param trials: ``(..., N, W)`` trials, time last.
+    :param baseline_mask: ``(W,)`` pre-event samples; ``baseline`` only.
+    :param scale: ``centred`` only: ``(..., 1)`` the rows' unit
+        (:func:`recording_scale` of the recording); ``None`` keeps the input's.
+    :return: ``(..., W)`` float64.
+    """
+    _check_reference(reference, baseline_mask, np.shape(trials)[-1])
+    if reference == "baseline":
+        z, _rel, _pos = at.baseline_normalise(trials, baseline_mask)
+        return np.median(z, axis=-2)
+    mean = np.asarray(trials, dtype=np.float64).mean(axis=-2)
+    centred = mean - mean.mean(axis=-1, keepdims=True)
+    return centred if scale is None else centred / scale
+
+
 def onset_tf_maps(
     sources: np.ndarray,
     onsets: np.ndarray,
     pre: int,
     post: int,
-    baseline_mask: np.ndarray,
+    baseline_mask: np.ndarray | None,
+    reference: str = "baseline",
 ) -> np.ndarray:
-    """Every recording's event-locked TF map in units of its pre-event SD.
+    """Every recording's event-locked TF map (:func:`reference_map`).
 
-    :func:`~src.analysis.assr_trials.baseline_tf_map` per recording: each trial
-    minus its own pre-event mean, over the pre-event SD pooled across the recording's
-    trials, and the median over trials.
+    ``baseline`` is :func:`~src.analysis.assr_trials.baseline_tf_map` per recording:
+    each trial minus its own pre-event mean, over the pre-event SD pooled across the
+    recording's trials, and the median over trials.
 
     :param sources: ``(P, K, F, T)``.
     :param onsets: Event frames on the time axis; all must fit (:func:`usable_onsets`).
-    :param baseline_mask: ``(pre + post,)`` pre-event samples.
+    :param baseline_mask: ``(pre + post,)`` pre-event samples; ``None`` for
+        ``centred``.
     :return: ``(P, K, F, pre + post)``.
     """
     if np.ndim(sources) != 4:
         raise ValueError(f"sources must be (P, K, F, T); got {np.shape(sources)}.")
-    if np.size(baseline_mask) != pre + post:
-        raise ValueError(
-            f"baseline_mask has {np.size(baseline_mask)} samples; the epoch "
-            f"has {pre + post}."
-        )
-    return np.stack(
-        [at.baseline_tf_map(row, onsets, pre, post, baseline_mask) for row in sources]
-    ).astype(np.float32)
+    _check_reference(reference, baseline_mask, pre + post)
+    if reference == "baseline":
+        maps = [
+            at.baseline_tf_map(row, onsets, pre, post, baseline_mask) for row in sources
+        ]
+    else:
+        maps = [
+            reference_map(
+                at.cut_trials(row, onsets, pre, post)[0],
+                reference,
+                scale=recording_scale(row),
+            )
+            for row in sources
+        ]
+    return np.stack(maps).astype(np.float32)
 
 
 def window_values(
@@ -504,8 +766,9 @@ def circular_onset_maps(
     onsets: np.ndarray,
     pre: int,
     post: int,
-    baseline_mask: np.ndarray,
+    baseline_mask: np.ndarray | None,
     shifts: np.ndarray | None = None,
+    reference: str = "baseline",
 ) -> np.ndarray:
     """:func:`onset_tf_maps` of every recording circularly shifted along time.
 
@@ -515,10 +778,12 @@ def circular_onset_maps(
 
     :param sources: ``(P, K, F, T)``.
     :param shifts: ``(P,)`` samples; ``None`` shifts nothing.
+    :param reference: How each map is referenced (:func:`reference_map`).
     :return: ``(P, K, F, pre + post)`` float32.
     """
     if np.ndim(sources) != 4:
         raise ValueError(f"sources must be (P, K, F, T); got {np.shape(sources)}.")
+    _check_reference(reference, baseline_mask, pre + post)
     n_rec, n_times = sources.shape[0], sources.shape[-1]
     shifts = np.zeros(n_rec, dtype=int) if shifts is None else np.asarray(shifts)
     if shifts.shape != (n_rec,):
@@ -527,9 +792,10 @@ def circular_onset_maps(
     out = np.empty((*sources.shape[:3], pre + post), dtype=np.float32)
     for row in range(n_rec):
         index = (windows - int(shifts[row])) % n_times
-        trials = np.asarray(sources[row], dtype=np.float64)[..., index]  # (K,F,N,W)
-        z, _rel, _pos = at.baseline_normalise(trials, baseline_mask)
-        out[row] = np.median(z, axis=-2)
+        recording = np.asarray(sources[row], dtype=np.float64)
+        trials = recording[..., index]  # (K, F, N, W)
+        scale = recording_scale(recording) if reference == "centred" else None
+        out[row] = reference_map(trials, reference, baseline_mask, scale)
     return out
 
 
@@ -749,10 +1015,13 @@ class MetricContext:
 
     :param sources_by_condition: Condition → ``(P_c, K, F, T)``.
     :param onsets_by_condition: Condition → event frames, all windows inside.
+    :param baseline_mask: ``(pre + post,)`` pre-event samples; ``None`` for
+        ``centred``.
     :param window_mask: ``(pre + post,)`` epoch samples the onset metrics read.
     :param bin_width: Samples per whole-recording bin.
     :param isc_window: ``(width, step)`` samples of the ISC over time
         (:meth:`evaluate`); ``None`` skips it.
+    :param reference: How the onset maps are referenced (:func:`reference_map`).
     """
 
     def __init__(
@@ -763,12 +1032,14 @@ class MetricContext:
         *,
         pre: int,
         post: int,
-        baseline_mask: np.ndarray,
+        baseline_mask: np.ndarray | None,
         window_mask: np.ndarray,
         bin_width: int,
         paired: bool,
         isc_window: tuple[int, int] | None = None,
+        reference: str = "baseline",
     ) -> None:
+        _check_reference(reference, baseline_mask, pre + post)
         self.conditions = list(conditions)
         self.n_times = min(np.shape(sources_by_condition[c])[-1] for c in conditions)
         self.sources = {
@@ -776,7 +1047,10 @@ class MetricContext:
         }
         self.onsets = {c: np.asarray(onsets_by_condition[c]) for c in self.conditions}
         self.pre, self.post = pre, post
-        self.baseline_mask = np.asarray(baseline_mask, dtype=bool)
+        self.reference = reference
+        self.baseline_mask = (
+            None if baseline_mask is None else np.asarray(baseline_mask, dtype=bool)
+        )
         self.window_mask = np.asarray(window_mask, dtype=bool)
         self.bin_width = int(bin_width)
         self.paired = paired and len(self.conditions) == 2
@@ -806,6 +1080,7 @@ class MetricContext:
                 self.post,
                 self.baseline_mask,
                 None if shifts is None else shifts[c],
+                self.reference,
             )
             for c in self.conditions
         }

@@ -120,9 +120,9 @@ others):
 - the metrics: onset and whole-recording TF energies, as the SNR of each condition
   and of both pooled and as Placebo − Psilocybin; the CorrCA ISC over the whole map;
 - the ISC per frequency and over time;
-- the forward patterns `A = R W (Wᵀ R W)⁻¹`, per recording and per condition, beside
-  the fit's shared pattern and filter (`topomaps_CC<k>.png`,
-  `condition_mean_topomaps.png`, `participants/topomaps_*`);
+- the forward patterns `A = R W (Wᵀ R W)⁻¹`, per recording and per condition
+  (`condition_mean_topomaps.png`, `participants/topomaps_*`); the fit's shared
+  pattern and filter are `shared_spatial_topomap_{pattern,filter}.png`;
 - new here, `condition_mean_tf_maps_whole.png`: the condition mean of the binned
   (`--whole_bin_s`) time-z-scored maps over the whole piece. A row of z-scored maps
   averages away from 0 only where the listeners share a moment. This is what the
@@ -132,6 +132,17 @@ others):
 always reads its own. With `placebo_fit_all` and the default paired cohort, the fit
 sees every Placebo recording, but the conditions are compared on the pairs only, as
 in 06b.
+
+As in stage 10, every run also reads the paired Placebo − Psilocybin view when the
+view asked for is another one (`--no_comparison` skips it). The fit, the projection
+and the refit shift null's surrogate fits are made once and shared; each view reads
+them out on its own (the read-out under the 200 surrogate fits is the part that
+repeats). For a one-condition fit (`placebo_fit`, `placebo_fit_all`,
+`psilocybin_fit`) the comparison is **descriptive**: the fit's own condition is
+in-sample and favoured, the other out-of-sample, so a Placebo − Psilocybin difference
+in its favour is expected even with no drug effect. There is no condition-swap null for
+those fits (relabelling would change the filters), and the figures' titles say which
+condition was fitted.
 
 ## In-sample, so the null refits
 
@@ -217,7 +228,7 @@ condition comparison is the paired Wilcoxon of the leave-one-out ISC
         influence/corrca_influence.png, influence/corrca_heldout_isc.png
         <view>/
             condition_mean_topomaps.png, participants/topomaps_*.png,
-            topomaps_CC<k>.png, condition_isc.png, frequency_isc.png,
+            condition_isc.png, frequency_isc.png,
             isc_time.png, condition_mean_tf_maps_whole.png
             <events>/<epoch>/
                 condition_mean_tf_maps_onset.png, participants/onset_*.png,
@@ -225,8 +236,8 @@ condition comparison is the paired Wilcoxon of the leave-one-out ISC
                 swap_null.png
 
 `<view>` is the conditions read and the cohort (`Placebo-Psilocybin_paired`,
-`Placebo_all`). `<epoch>` is stage 10's token
-(`epoch_-50_150ms__baseline_-50_-20ms`).
+`Placebo_all`). `<epoch>` is stage 10's token (`epoch_-205_205ms__centred` by
+default, `epoch_-50_150ms__baseline_-50_-20ms` with `--reference baseline`).
 
 ## Next steps
 

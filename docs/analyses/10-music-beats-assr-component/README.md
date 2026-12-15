@@ -47,8 +47,10 @@ bass notes), `beat` (CLASSIC) or `section`. The default is each piece's alignmen
 events: kicks for PSYTRANCE, beats for CLASSIC. Doubtful labels are dropped unless
 `--keep_uncertain` is given. `--min_gap_s` thins events that are too close.
 
-Around each event a `[-pre_s, post_s)` trial is cut. Each trial is normalised the
-stage-06b way (`assr_trials.baseline_normalise`): the mean of its baseline window is
+Around each event a `[-pre_s, post_s)` trial is cut. By default the map is the
+**centred** one (`--reference centred`, below): the event in the middle of the epoch,
+no pre-event window. With `--reference baseline` (or `--baseline` alone) each trial is
+normalised the stage-06b way (`assr_trials.baseline_normalise`): the mean of its baseline window is
 subtracted and it is divided by the baseline SD pooled over the recording's trials.
 The median over trials is kept. The map is in units of the baseline SD.
 
@@ -95,6 +97,78 @@ example 5 cycles at 40 Hz, σ_t ≈ 20 ms), at the cost of frequency resolution.
   use no baseline at all. If they show synchrony and the onset ones do not, the
   baseline (or the blur above) is hiding it.
 
+### The centred reference (`--reference centred`, the default)
+
+The music has no silent gap before an event: the window before a kick holds the
+previous off-beat bass note's response (205 ms earlier) and, through the blur above,
+part of the kick's own. Subtracting it keeps only part of the response. A silence
+reference would need silence, but alignment crops every recording to the overlap of
+the TAGs: the PSYTRANCE store starts ~7 s into the track and the CLASSIC store keeps
+less than 1 s before the music and ~2 s after it.
+
+`--reference centred` drops the pre-event window instead (`reference_map`):
+
+1. Cut an epoch with the event in the middle (`CENTRED_EPOCH_DEFAULTS`): PSYTRANCE
+   −205…205 ms, one kick period (410.9 ms, to within a sample); CLASSIC −400…400 ms,
+   half the shortest gap between beats either side.
+2. Take the mean over trials of the time-z-scored component power. The mean, not
+   the baseline reference's median, keeps the map linear in the data: centring each
+   trial first and averaging after gives the same map, and sums over trials or
+   recordings can be accumulated in pieces. The price is that a burst of artefact in
+   a few trials moves it more than it would move a median.
+3. From each frequency row subtract its mean over the epoch, and divide it by the
+   row's SD over the whole recording (`recording_scale`).
+
+The channels' time z-score makes 0 the recording's mean. It does not make the
+component's scale common: the component is a weighted sum of z-scored channels, so
+its variance is `wᵀ R w`, which depends on the filter's scale and differs between
+recordings. The division by the row's recording SD puts each recording's
+map in its own SDs, so no participant outweighs the others in a group mean, as the
+baseline reference's pooled SD does. It is one constant per recording and row, so the
+map stays linear in the trials, and a circular shift leaves an SD unchanged, so the
+shift null is unaffected. But the beat-locked epochs sample only the passages
+with beats (PSYTRANCE: 1,013 kicks × 411 ms ≈ 416 s of 487 s, the intro and
+breakdowns left out), so their average sits off zero by whatever those passages
+differ from the rest of the recording. The shift null would not catch that offset:
+a shifted recording loses its alignment with the passages as well as with the beats.
+Step 3 removes it, row by row, and leaves the rise and fall over the cycle; over a
+whole cycle the mean is only the constant part, so none of the modulation is taken.
+
+The map is then in recording SDs, every row averages zero, and the onset metrics read
+the whole epoch (`--stimulus_interval` still overrides it): their energy measures how
+consistently, across participants, the map rises and falls with the beat. Both nulls
+run unchanged on the centred maps. CLASSIC's epoch spans no exact cycle (its beats are
+irregular), so there the epoch mean only approximates the cycle mean. The plot
+directory is `epoch_-205_205ms__centred`. Stage 11 takes the same flag.
+
+## The filter in the music's leading principal components (`--music_pca N`)
+
+The ASSR filter `w` is applied to the music reduced to its `N` leading principal
+components. That is the filter projected onto them: `wᵀ(U Uᵀ x) = (U Uᵀ w)ᵀ x`, `U` the
+leading eigenvectors of the music's channel covariance (`pca_restricted_filters`). It
+drops the part of the filter that points along low-variance music directions.
+
+- **The basis** is the channel covariance of the z-scored power (the input the filter
+  is applied to), pooled over every bin, frame and recording of the piece in both
+  conditions (`pooled_channel_covariance`). It is label-blind, so one restricted
+  filter serves both conditions and both views, and the Placebo − Psilocybin
+  comparison sets the same filter against both.
+- **The cost**: the covariance needs a full read of every recording before the
+  projection. Each recording's covariance is cached under
+  `results/psilo_music/music_channel_covariance/<Condition>_<Music>/` (keyed by
+  participant, frame count, power scale and channel set), so the first run pays one
+  extra read and later runs (other stores, epochs, references, `N`) none.
+- **How much it changes**: the log gives, per component, the correlation of the
+  restricted component with the unrestricted one on the music,
+  `sqrt(Σ_{i≤N} λ_i a_i² / Σ_i λ_i a_i²)` with `a = Uᵀ w`. On a 4-recording, 12-s
+  sample, the pca-3 `placebo_fit_all` CC 1 gave 0.91 at `N = 1`, 0.97 at 2–3 and
+  0.9998 at 10: the component is carried almost entirely by the music's leading
+  directions, so a large `N` reproduces the unrestricted run.
+
+The variant is named `<variant>__music_pca<N>` in the result files and plot
+directories, and `topomaps_CC<k>.png` shows the ASSR filter beside the restricted
+one.
+
 ## Metrics
 
 Each metric gives one value per component (`MetricContext`), and every frequency row
@@ -102,7 +176,7 @@ weighs the same.
 
 | Metric | What it reads |
 |---|---|
-| `onset_snr__<c>` | onset maps of condition *c* over the post-event window (`--stimulus_interval`, default `0:post_s`): the energy (mean moderated t², as in stage 09) of the one-sample t against 0 |
+| `onset_snr__<c>` | onset maps of condition *c* over `--stimulus_interval` (default the whole epoch; `0:post_s` with `--reference baseline`): the energy (mean moderated t², as in stage 09) of the one-sample t against 0 |
 | `onset_snr__joined` | the same, every recording of both conditions pooled |
 | `onset_contrast` | the same, of the paired Placebo − Psilocybin t (paired cohort only) |
 | `whole_snr__<c>`, `whole_snr__joined`, `whole_contrast` | the same three on the whole recording's binned maps (`--whole_bin_s`, default 0.2 s), with no events and no baseline |
@@ -233,9 +307,18 @@ paired. `--cohort all` reads every recording of each condition; there is then no
 contrast and no ISC test. `--conditions Placebo --cohort all` is the Placebo-only
 variant.
 
+Every run also reads the paired Placebo − Psilocybin view (`COMPARISON_VIEW`) when the
+view asked for is another one: the ASSR filters are fitted on Placebo ASSR data (or
+both conditions'), and the comparison shows how the component behaves under
+Psilocybin beside it. `--no_comparison` skips it. Every recording either view needs is
+projected once (the projection is most of the run time); each view then gets its own
+maps, metrics, both nulls, result files (`<view>`: `Placebo_all`,
+`Placebo-Psilocybin_paired`) and plot directory. The music is out-of-sample for the
+filter in both conditions, so the condition-swap null holds for the comparison.
+
 ## Outputs
 
-    results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<events>__<epoch>
+    results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<view>__<events>__<epoch>
         __values.csv                 # each map's mean over --stimulus_interval, per frequency
         __metrics.csv                # the observed metrics
         __shift_null.csv, __shift_null.npz   # every metric against its null; shifts,
@@ -246,13 +329,16 @@ variant.
         __isc_frequency.csv, __isc_frequency_participants.csv
         __maps.npz                   # onset maps, participants, trial counts,
                                      # filters, ASSR and music patterns
+    plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/
+        condition_mean_tf_maps_whole.png   # the whole track (--whole_bin_s bins), sections marked
     plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/<events>/<epoch>/
         condition_mean_tf_maps_onset.png, participants/onset_*.png,
         shift_null_isc.png, shift_null_contrast.png, shift_null_snr.png,
         swap_null.png, isc_time.png,
         condition_isc.png, frequency_isc.png, topomaps_CC<k>.png
 
-`<epoch>` is, e.g., `epoch_-50_150ms__baseline_-50_-20ms`.
+`<epoch>` is, e.g., `epoch_-205_205ms__centred` (the default), or
+`epoch_-50_150ms__baseline_-50_-20ms` with `--reference baseline`.
 
 ## Next steps
 

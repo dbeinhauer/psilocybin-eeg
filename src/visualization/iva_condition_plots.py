@@ -201,11 +201,11 @@ def _column_limits(
     }
 
 
-def _weighting_note(equalize: bool) -> str:
+def _weighting_note(equalize: bool, unit: str = "baseline SD") -> str:
     return (
         "equal-weighted participants"
         if equalize
-        else "trial-normalised participants (baseline SD)"
+        else f"trial-normalised participants ({unit})"
     )
 
 
@@ -450,6 +450,8 @@ def plot_condition_mean_tf_maps(
     equalize: bool = True,
     save_path: Optional[Path] = None,
     component_names: Optional[Sequence[str]] = None,
+    unit: str = "baseline SD",
+    panel_size: tuple[float, float] = (3.0, 2.6),
 ):
     """Condition-mean component TF maps: rows = conditions, columns = components.
 
@@ -480,6 +482,9 @@ def plot_condition_mean_tf_maps(
     :param scale_indices: Components each participant's equal-weighting scale is
         measured over; ``None`` uses *comp_indices*. Pass every fitted component to
         draw a subset of columns with the same group means as the full grid.
+    :param unit: That common unit, named in the title when ``equalize`` is ``False``.
+    :param panel_size: ``(width, height)`` inches of each panel; a long time axis (a
+        whole track) wants a wide one.
     :param equalize: Rescale each participant to equal weight first. ``False`` for
         maps already in a common unit (trial-normalised, baseline SD), which the
         rescaling would undo.
@@ -523,7 +528,7 @@ def plot_condition_mean_tf_maps(
     fig, axes = plt.subplots(
         len(rows),
         len(comp_indices),
-        figsize=(3.0 * len(comp_indices), 2.6 * len(rows)),
+        figsize=(panel_size[0] * len(comp_indices), panel_size[1] * len(rows)),
         squeeze=False,
         layout="constrained",
     )
@@ -565,7 +570,7 @@ def plot_condition_mean_tf_maps(
 
     fig.suptitle(
         f"Condition-mean component TF maps — {label}\n"
-        f"{_scale_note(len(conditions))}  |  {_weighting_note(equalize)}"
+        f"{_scale_note(len(conditions))}  |  {_weighting_note(equalize, unit)}"
         f"{'' if alignment_note is None else f'  |  sign: {alignment_note}'}",
         fontsize=11,
     )
@@ -765,6 +770,7 @@ def plot_participant_condition_tf_maps(
     component_prefix: str = "IC",
     equalize: bool = True,
     component_names: Optional[Sequence[str]] = None,
+    unit: str = "baseline SD",
 ) -> list[Path]:
     """One figure per component: every participant's TF map, condition per row.
 
@@ -794,6 +800,7 @@ def plot_participant_condition_tf_maps(
     :param component_prefix: Component label, e.g. ``"IC"`` (IVA) or ``"CC"`` (CorrCA).
     :param equalize: Rescale each participant to equal weight first; ``False`` for maps
         already in a common unit (trial-normalised, baseline SD).
+    :param unit: That common unit, on the colour bar when ``equalize`` is ``False``.
     :param component_names: Per source, the title in place of ``"<prefix> k"``; file
         names keep the prefix.
     :return: One path per component, in *comp_indices* order.
@@ -901,11 +908,7 @@ def plot_participant_condition_tf_maps(
                 ax=axes.ravel().tolist(),
                 fraction=0.03,
                 pad=0.02,
-                label=(
-                    "source (a.u., per-participant scale)"
-                    if equalize
-                    else "baseline SD"
-                ),
+                label=("source (a.u., per-participant scale)" if equalize else unit),
             )
         row_note = (
             "row = condition, column = participant (by ID)"
@@ -916,7 +919,7 @@ def plot_participant_condition_tf_maps(
             f"{_component_name(k, component_prefix, component_names)} —component TF "
             f"map per participant — {label}\n"
             f"{row_note}  |  "
-            f"{_weighting_note(equalize)}, shared |source| ≤ {vlim:.3g}"
+            f"{_weighting_note(equalize, unit)}, shared |source| ≤ {vlim:.3g}"
             f"{'' if alignment_note is None else f'  |  sign: {alignment_note}'}",
             fontsize=11,
         )

@@ -8,13 +8,25 @@ stage-06b CorrCA store fitted on the ASSR (chosen by ``--runs``, ``--n_pca``,
 1. Each recording's wavelet power is z-scored along time per (channel, frequency), as
    the fit's input was, and projected through the filter at every frequency.
 2. Around each annotated music event (``--event_kinds``; default the kicks of
-   PSYTRANCE, the beats of CLASSIC) a ``[-pre_s, post_s)`` trial is cut, normalised by
-   a pre-event window that stops short of the onset (``--baseline``), and the median
-   over trials kept: the stage-06b/09 onset-locked TF map, music events as onsets.
-   Defaults per piece (``mb.EPOCH_DEFAULTS``): PSYTRANCE −50…150 ms, baseline
-   −50…−20 ms (kick and bass ~205 ms apart); CLASSIC −250…530 ms, baseline
-   −250…−50 ms (beats >= ~0.8 s apart). ``--pre_s``/``--post_s``/``--baseline``
-   override them for every piece of the run.
+   PSYTRANCE, the beats of CLASSIC) a ``[-pre_s, post_s)`` trial is cut with the
+   event in the middle (``mb.CENTRED_EPOCH_DEFAULTS``: PSYTRANCE ±205 ms, one kick
+   period; CLASSIC ±400 ms) and the event-locked map referenced (``--reference``,
+   ``mb.reference_map``):
+
+   * ``centred`` (default): the mean over trials of the component power, each
+     frequency row minus its mean over the epoch and over its SD over the whole
+     recording; the onset metrics read the whole epoch. A short pre-event window
+     holds part of the event's own wavelet-smeared response and, with no silence
+     before a beat, the previous one's; the centring keeps the whole rise and fall
+     within the cycle and removes only the offset of the beat-locked passages from
+     the recording's mean.
+   * ``baseline`` (or ``--baseline`` alone): every trial normalised by a pre-event
+     window that stops short of the onset, the median over trials kept, the onset
+     metrics reading after the event: the stage-06b/09 onset-locked TF map. Defaults
+     per piece (``mb.EPOCH_DEFAULTS``): PSYTRANCE −50…150 ms, baseline −50…−20 ms;
+     CLASSIC −250…530 ms, baseline −250…−50 ms.
+
+   ``--pre_s``/``--post_s``/``--baseline`` override them for every piece of the run.
 3. Metrics (``mb.MetricContext``), each per component: the TF energy (mean moderated
    t², every frequency row equal) of the onset maps over the post-event window and of
    the whole recording's binned maps (``--whole_bin_s``), read as the SNR of each
@@ -42,7 +54,9 @@ stage-06b CorrCA store fitted on the ASSR (chosen by ``--runs``, ``--n_pca``,
    figure per family (ISC, Placebo − Psilocybin, SNR), one row per analysis with the
    conditions side by side; the swap null; the ISC over time; the component's ISC over the whole map per condition (paired
    Wilcoxon) and per frequency; the ASSR filter and pattern beside the component's
-   forward pattern on the music data, ``A = R w / (wᵀ R w)`` (``--pattern_freqs``).
+   forward pattern on the music data, ``A = R w / (wᵀ R w)`` (``--pattern_freqs``);
+   and the condition-mean TF map of the whole track (``--whole_bin_s`` bins, the
+   PSYTRANCE sections marked), to see any pattern the events do not lock to.
 
 Runs (the stage-06b fits; their filters are shared by every recording):
 ``tracks`` (time-axis join), ``separate`` (subject-axis join), ``placebo_fit``
@@ -54,6 +68,21 @@ conditions, so the difference map is a paired one; ``all`` reads every recording
 each condition (no contrast metrics). ``--conditions Placebo --cohort all`` is the
 Placebo-only variant.
 
+Music PCA (``--music_pca N``): the music data reduced to its N leading principal
+components before the filter is applied, which is the filter projected onto them
+(``mb.pca_restricted_filters``); the basis is the channel covariance pooled over every
+recording of both conditions (label-blind, one filter for every view), each
+recording's covariance cached under ``<results_dir>/music_channel_covariance/``. The
+log gives each component's correlation with the unrestricted one on the music; the
+variant is named ``<variant>__music_pca<N>`` in the files and plot directories, and the
+topomaps show the ASSR filter beside the restricted one.
+
+Views: every run also reads the paired Placebo − Psilocybin comparison
+(``COMPARISON_VIEW``) when the view asked for is another one, so a Placebo-only run
+always shows how the component behaves under Psilocybin too (``--no_comparison``
+skips it). Every recording either view needs is projected once; each view then has
+its own maps, metrics, nulls, files (``<view>``, e.g. ``Placebo_all``) and figures.
+
 The music events and the wavelet store share the cropped clock
 (:mod:`src.preprocessing.music_labels`), so an event at ``time_s`` is frame
 ``round(time_s * 250)`` of the store. The events come faster than the wavelet's own time
@@ -64,7 +93,7 @@ is never free of the event itself. Method and caveats:
 Outputs::
 
     results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__
-        <MusicType>__<events>__<epoch>
+        <MusicType>__<view>__<events>__<epoch>
         __values.csv                     # window mean of every onset map per frequency
         __metrics.csv                    # observed metrics
         __shift_null.csv, __shift_null.npz   # with --shift_null
@@ -74,6 +103,8 @@ Outputs::
         __isc_frequency.csv, __isc_frequency_participants.csv
         __maps.npz                       # onset maps, filters, ASSR / music patterns
     plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<MusicType>/
+        <spectrum>/<variant>/pca_<N>/
+            condition_mean_tf_maps_whole.png   # the whole track, 0.2 s bins
         <spectrum>/<variant>/pca_<N>/<events>/<epoch>/
             condition_mean_tf_maps_onset.png, participants/onset_*.png,
             shift_null_isc.png, shift_null_contrast.png, shift_null_snr.png,
@@ -81,7 +112,8 @@ Outputs::
             isc_time.png,
             condition_isc.png, frequency_isc.png, topomaps_CC<k>.png
 
-``<epoch>`` is ``epoch_-50_150ms__baseline_-50_-20ms`` for the PSYTRANCE default.
+``<epoch>`` is ``epoch_-205_205ms__centred`` for the PSYTRANCE default,
+``epoch_-50_150ms__baseline_-50_-20ms`` with ``--reference baseline``.
 
 Examples::
 
@@ -89,6 +121,9 @@ Examples::
 
     python scripts/run_music_beats_assr_component.py --runs placebo_fit_all \\
         --music_type PSYTRANCE --event_kinds bass --conditions Placebo
+
+    python scripts/run_music_beats_assr_component.py --runs placebo_fit_all \\
+        --reference baseline
 
     python scripts/run_music_beats_assr_component.py --n_subjects 4 --n_times 6000
 """
@@ -99,6 +134,7 @@ import argparse
 import logging
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib
@@ -170,6 +206,12 @@ RUNS = {
     "placebo_fit_all": IvaVariants.CORRCA_CHANNEL_PLACEBO_FIT_ALL,
 }
 COHORTS = ("paired", "all")
+#: ``(width, height)`` inches of a whole-track TF panel: ~2,400 bins of 0.2 s.
+WHOLE_PANEL_SIZE = (14.0, 2.6)
+#: The view every run reads besides the requested one (``--no_comparison`` skips it):
+#: the paired Placebo − Psilocybin comparison, also for a filter or fit that saw only
+#: Placebo, to see how the component behaves under Psilocybin.
+COMPARISON_VIEW = ([c.value for c in REAL_CONDITIONS], "paired")
 MUSIC_TYPES = (MusicTypeVariants.CLASSICAL, MusicTypeVariants.PSYTRANCE)
 
 
@@ -231,6 +273,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="paired: only participants with every --conditions entry; all: every "
         "recording of each condition.",
     )
+    add_comparison_arg(music)
+    music.add_argument(
+        "--music_pca",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Restrict the ASSR filter to the music's N leading principal components "
+        "(the music data reduced to them, then filtered): the channel covariance of "
+        "every recording of both conditions, cached per recording under "
+        "<results_dir>/music_channel_covariance/. Off by default.",
+    )
     music.add_argument(
         "--event_kinds",
         nargs="+",
@@ -270,15 +323,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--pre_s",
         type=float,
         default=None,
-        help="Seconds before each event; default per piece (PSYTRANCE 0.05, "
-        "CLASSIC 0.25).",
+        help="Seconds before each event; default per piece (PSYTRANCE 0.205, "
+        "CLASSIC 0.4; with --reference baseline 0.05 and 0.25).",
     )
     epoch.add_argument(
         "--post_s",
         type=float,
         default=None,
-        help="Seconds after each event; default per piece (PSYTRANCE 0.15, "
-        "CLASSIC 0.53).",
+        help="Seconds after each event; default per piece (PSYTRANCE 0.205, "
+        "CLASSIC 0.4; with --reference baseline 0.15 and 0.53).",
     )
     epoch.add_argument(
         "--baseline",
@@ -286,14 +339,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Pre-event window 'lo:hi' s (write --baseline=-0.25:-0.05); default per "
         "piece (PSYTRANCE -0.05:-0.02, CLASSIC -0.25:-0.05). -<pre_s>:0 is the "
-        "whole pre-event span.",
+        "whole pre-event span. Selects --reference baseline.",
     )
+    add_reference_arg(epoch)
     epoch.add_argument(
         "--stimulus_interval",
         type=_stimulus_interval,
         default=None,
-        help="Post-event window 'lo:hi' s the onset metrics and __values.csv read; "
-        "default 0:post_s.",
+        help="Window 'lo:hi' s the onset metrics and __values.csv read; default "
+        "the whole epoch (with --reference baseline 0:post_s).",
     )
     epoch.add_argument(
         "--whole_bin_s",
@@ -371,6 +425,7 @@ def run(args: argparse.Namespace) -> None:
     """Every requested store, applied to every requested music type."""
     if any(k < 1 for k in args.components):
         raise ValueError(f"--components are 1-based; got {args.components}.")
+    resolve_reference(args)
     for name in args.runs:
         variant = RUNS[name]
         if args.log_power:
@@ -427,10 +482,51 @@ def _load_store(
     }
 
 
+def add_comparison_arg(group: argparse._ArgumentGroup) -> None:
+    group.add_argument(
+        "--no_comparison",
+        action="store_true",
+        help="Read only --conditions / --cohort. By default a run also reads the "
+        "paired Placebo-Psilocybin view when that is not the one asked for.",
+    )
+
+
+def add_reference_arg(group: argparse._ArgumentGroup) -> None:
+    group.add_argument(
+        "--reference",
+        choices=mb.REFERENCES,
+        default=None,
+        help="centred (the default): no pre-event window; the mean over trials, "
+        "each frequency row minus its mean over an epoch with the event in the "
+        "middle, over its SD over the whole recording. baseline: every trial "
+        "referenced to its pre-event window (--baseline); giving --baseline alone "
+        "selects it.",
+    )
+
+
+def resolve_reference(args: argparse.Namespace) -> None:
+    """Fill in ``--reference``: ``baseline`` when only ``--baseline`` was given,
+    else ``centred``."""
+    if args.reference is None:
+        args.reference = "baseline" if args.baseline is not None else "centred"
+
+
 def _epoch(
     args: argparse.Namespace, music_type: MusicTypeVariants
-) -> tuple[float, float, tuple[float, float]]:
-    """``(pre_s, post_s, baseline)``: the flags, else the piece's defaults."""
+) -> tuple[float, float, tuple[float, float] | None]:
+    """``(pre_s, post_s, baseline)``: the flags, else the piece's defaults;
+    ``baseline`` is ``None`` for ``--reference centred``."""
+    if args.reference == "centred":
+        if args.baseline is not None:
+            raise ValueError(
+                "--baseline has no use with --reference centred; drop one of them."
+            )
+        pre_d, post_d = mb.CENTRED_EPOCH_DEFAULTS[music_type]
+        return (
+            pre_d if args.pre_s is None else args.pre_s,
+            post_d if args.post_s is None else args.post_s,
+            None,
+        )
     default = mb.EPOCH_DEFAULTS[music_type]
     pre_s = default.pre_s if args.pre_s is None else args.pre_s
     post_s = default.post_s if args.post_s is None else args.post_s
@@ -446,11 +542,47 @@ def _epoch(
     return pre_s, post_s, (lo, hi)
 
 
-def _epoch_token(pre_s: float, post_s: float, baseline: tuple[float, float]) -> str:
+def _epoch_token(
+    pre_s: float, post_s: float, baseline: tuple[float, float] | None
+) -> str:
     return (
         f"epoch_{-round(pre_s * 1000)}_{round(post_s * 1000)}ms__"
-        f"{baseline_label(baseline)}"
+        f"{'centred' if baseline is None else baseline_label(baseline)}"
     )
+
+
+def epoch_tag(pre_s: float, post_s: float, baseline: tuple[float, float] | None) -> str:
+    """The epoch and its reference, for figure titles and logs."""
+    reference = (
+        "centred on the epoch mean"
+        if baseline is None
+        else f"baseline {baseline[0] * 1000:g}…{baseline[1] * 1000:g} ms"
+    )
+    return f"−{pre_s * 1000:g}…{post_s * 1000:g} ms, {reference}"
+
+
+def onset_window(
+    args: argparse.Namespace,
+    pre_s: float,
+    post_s: float,
+    baseline: tuple[float, float] | None,
+) -> tuple[float, float]:
+    """The window the onset metrics read: the flag, else after the event for a
+    baseline reference and the whole epoch for a centred one (the centring makes
+    every row average zero over the epoch, so the rise and fall is its content)."""
+    if args.stimulus_interval is not None:
+        return args.stimulus_interval
+    return (-pre_s, post_s) if baseline is None else (0.0, post_s)
+
+
+def map_unit(baseline: tuple[float, float] | None) -> str:
+    """The unit of an event-locked map, for the figures."""
+    return "recording SD, row-centred" if baseline is None else "baseline SD"
+
+
+def epoch_marks(baseline: tuple[float, float] | None) -> list[float]:
+    """Vertical marks on the event-locked maps: the baseline window, the event."""
+    return [0.0] if baseline is None else [baseline[0], baseline[1], 0.0]
 
 
 def _null_figures(
@@ -483,78 +615,197 @@ def _null_figures(
     ]
 
 
+def run_label(variant: IvaVariants, args: argparse.Namespace) -> str:
+    """The store's variant, plus ``__music_pca<N>`` when its filter is restricted."""
+    suffix = f"__music_pca{args.music_pca}" if args.music_pca else ""
+    return f"{variant.value}{suffix}"
+
+
+def _results_dir(args: argparse.Namespace) -> Path:
+    if args.results_dir:
+        return Path(args.results_dir)
+    return ProjectPaths.PROJECT_ROOT / "results" / ExperimentNames.PSILO_MUSIC.value
+
+
+def _restrict_to_music_pca(
+    args: argparse.Namespace,
+    store: dict,
+    music_type: MusicTypeVariants,
+    wavelet_sets: dict,
+) -> dict:
+    """*store* with its filters projected onto the music's leading ``--music_pca``
+    principal components (``mb.pca_restricted_filters``), the basis pooled over every
+    recording of both conditions; the original filters kept as ``assr_filters``."""
+    participants = mb.cohort(
+        {c: s.participants for c, s in wavelet_sets.items()},
+        paired=False,
+        n_subjects=args.n_subjects,
+    )
+    _logger.info(
+        f"[{music_type.value}] music PCA {args.music_pca}: channel covariance of "
+        + ", ".join(f"{c} {len(ps)}" for c, ps in participants.items())
+        + " recording(s) (cached per recording)"
+    )
+    covariance, _n = mb.pooled_channel_covariance(
+        wavelet_sets,
+        participants,
+        store["channels"],
+        n_times=args.n_times,
+        log_power=args.log_power,
+        freq_chunk=args.freq_chunk,
+        cache_dir=_results_dir(args) / "music_channel_covariance",
+    )
+    restricted, correlation = mb.pca_restricted_filters(
+        store["filters"], covariance, args.music_pca
+    )
+    _logger.info(
+        f"[{music_type.value}] music PCA {args.music_pca}: r(restricted, ASSR "
+        f"component) on the music per component {np.round(correlation, 4).tolist()} "
+        "(1 = the restriction changes nothing)"
+    )
+    return {
+        **store,
+        "filters": restricted,
+        "assr_filters": store["filters"],
+        "music_pca_correlation": correlation,
+    }
+
+
+def analysis_views(args: argparse.Namespace) -> list[tuple[list[str], str]]:
+    """``(conditions, cohort)`` of every view a run reads: the requested one and,
+    unless ``--no_comparison``, the paired Placebo − Psilocybin comparison."""
+    views = [(at.resolve_conditions(args.conditions), args.cohort)]
+    if not args.no_comparison and views[0] != COMPARISON_VIEW:
+        views.append(COMPARISON_VIEW)
+    return views
+
+
+def view_token(conditions: list[str], cohort: str) -> str:
+    return f"{'-'.join(conditions)}_{cohort}"
+
+
+@dataclass(frozen=True)
+class _Readout:
+    """What every view of one store on one piece shares: events, epoch, components."""
+
+    events_token: str
+    baseline: tuple[float, float] | None
+    token: str
+    components: list[int]
+    comp_index: list[int]
+    comp_names: list[str]
+    freqs: np.ndarray
+    sfreq: float
+    pre: int
+    post: int
+    epoch_times: np.ndarray
+    baseline_mask: np.ndarray | None
+    window: tuple[float, float]
+    window_mask: np.ndarray
+    tag: str
+
+
 def run_music(
     args: argparse.Namespace,
     variant: IvaVariants,
     store: dict,
     music_type: MusicTypeVariants,
 ) -> None:
-    """One store on one music type: project, cut, average, test, draw."""
+    """One store on one music type: project every recording once, then cut,
+    average, test and draw each view (:func:`analysis_views`)."""
     experiment = ExperimentNames.PSILO_MUSIC
-    conditions = at.resolve_conditions(args.conditions)
-    paired = args.cohort == "paired"
+    views = analysis_views(args)
+    needed = sorted({c for conditions, _ in views for c in conditions})
     kinds = _event_kinds(args, music_type)
     events_token = "+".join(k.value for k in kinds)
     pre_s, post_s, baseline = _epoch(args, music_type)
-    token = _epoch_token(pre_s, post_s, baseline)
     components = list(args.components)
-    comp_index = list(range(len(components)))
     comp_names = [f"{COMPONENT_PREFIX} {k}" for k in components]
 
+    pooled = [c.value for c in REAL_CONDITIONS] if args.music_pca else []
     wavelet_sets = {
         c: find_wavelet_set(
             wavelet_label_dir(
                 args.wavelet_data_dir, experiment, f"{c}_{music_type.value}"
             )
         )
-        for c in conditions
+        for c in sorted(set(needed) | set(pooled))
     }
-    freqs = wavelet_sets[conditions[0]].freqs
-    sfreq = wavelet_sets[conditions[0]].sfreq
-    for c in conditions[1:]:
+    freqs = wavelet_sets[needed[0]].freqs
+    sfreq = wavelet_sets[needed[0]].sfreq
+    for c in needed[1:]:
         if (
             not np.allclose(wavelet_sets[c].freqs, freqs)
             or wavelet_sets[c].sfreq != sfreq
         ):
             raise ValueError(f"{music_type.value}: the conditions' caches differ.")
-    participants = mb.cohort(
-        {c: wavelet_sets[c].participants for c in conditions},
-        paired=paired,
-        n_subjects=args.n_subjects,
-    )
+    view_participants = [
+        mb.cohort(
+            {c: wavelet_sets[c].participants for c in conditions},
+            paired=cohort == "paired",
+            n_subjects=args.n_subjects,
+        )
+        for conditions, cohort in views
+    ]
+    loaded = {
+        c: sorted({p for vp in view_participants for p in vp.get(c, [])})
+        for c in needed
+    }
     pre, post = mb.epoch_samples(pre_s, post_s, sfreq)
     epoch_times = at.epoch_time_base(pre, post, sfreq)
-    baseline_mask = baseline_window(epoch_times, baseline)
-    window = args.stimulus_interval or (0.0, post_s)
+    window = onset_window(args, pre_s, post_s, baseline)
     window_mask = (epoch_times >= window[0] - 1e-9) & (epoch_times < window[1] - 1e-9)
     if not window_mask.any():
         raise ValueError(f"--stimulus_interval {window} holds no epoch sample.")
-    tag = (
-        f"{variant.value} pca{args.n_pca} on {music_type.value}, {events_token} "
-        f"(−{pre_s * 1000:g}…{post_s * 1000:g} ms, baseline "
-        f"{baseline[0] * 1000:g}…{baseline[1] * 1000:g} ms)"
+    readout = _Readout(
+        events_token=events_token,
+        baseline=baseline,
+        token=_epoch_token(pre_s, post_s, baseline),
+        components=components,
+        comp_index=list(range(len(components))),
+        comp_names=comp_names,
+        freqs=freqs,
+        sfreq=sfreq,
+        pre=pre,
+        post=post,
+        epoch_times=epoch_times,
+        baseline_mask=(
+            None if baseline is None else baseline_window(epoch_times, baseline)
+        ),
+        window=window,
+        window_mask=window_mask,
+        tag=(
+            f"{run_label(variant, args)} pca{args.n_pca} on {music_type.value}, "
+            f"{events_token} ({epoch_tag(pre_s, post_s, baseline)})"
+        ),
     )
-    _logger.info(f"[{music_type.value}] {tag}")
+    _logger.info(
+        f"[{music_type.value}] {readout.tag}; views: "
+        + ", ".join(view_token(*v) for v in views)
+    )
 
-    # ---- 1. projection, per condition ---------------------------------------
-    sources, frames, covariances, n_samples = {}, {}, {}, {}
-    for condition in conditions:
+    # ---- 0. the filter restricted to the music's leading PCs (--music_pca) ----
+    if args.music_pca:
+        store = _restrict_to_music_pca(
+            args, store, music_type, {c: wavelet_sets[c] for c in pooled}
+        )
+
+    # ---- 1. projection of every recording any view reads, per condition -------
+    projected, frames = {}, {}
+    for condition in needed:
         _logger.info(
             f"[{music_type.value} {condition}] projecting "
-            f"{len(participants[condition])} recording(s) through {comp_names}"
+            f"{len(loaded[condition])} recording(s) through {comp_names}"
         )
-        projection = mb.project_components(
+        projected[condition] = mb.project_components(
             wavelet_sets[condition],
-            participants[condition],
+            loaded[condition],
             store["filters"],
             store["channels"],
             n_times=args.n_times,
             log_power=args.log_power,
             freq_chunk=args.freq_chunk,
         )
-        sources[condition] = projection.sources
-        covariances[condition] = projection.covariances
-        n_samples[condition] = projection.n_samples
         events = load_music_events(
             ConditionVariants(condition),
             music_type,
@@ -569,6 +820,54 @@ def run_music(
             min_gap_s=args.min_gap_s,
             sfreq=sfreq,
         )
+
+    for (conditions, cohort), participants in zip(views, view_participants):
+        _read_view(
+            args,
+            variant,
+            store,
+            music_type,
+            conditions,
+            cohort,
+            participants,
+            {c: projected[c].subset(participants[c]) for c in conditions},
+            frames,
+            readout,
+        )
+
+
+def _read_view(
+    args: argparse.Namespace,
+    variant: IvaVariants,
+    store: dict,
+    music_type: MusicTypeVariants,
+    conditions: list[str],
+    cohort: str,
+    participants: dict[str, list[str]],
+    projections: dict[str, mb.ComponentProjection],
+    frames: dict[str, np.ndarray],
+    readout: _Readout,
+) -> None:
+    """One view: the event-locked maps, the metrics, the nulls, the figures."""
+    experiment = ExperimentNames.PSILO_MUSIC
+    paired = cohort == "paired"
+    view = view_token(conditions, cohort)
+    events_token, baseline, token = (
+        readout.events_token,
+        readout.baseline,
+        readout.token,
+    )
+    components, comp_index = readout.components, readout.comp_index
+    comp_names, freqs, sfreq = readout.comp_names, readout.freqs, readout.sfreq
+    pre, post, epoch_times = readout.pre, readout.post, readout.epoch_times
+    baseline_mask, window = readout.baseline_mask, readout.window
+    window_mask = readout.window_mask
+    tag = f"{readout.tag}, {view}"
+    sources = {c: projections[c].sources for c in conditions}
+    covariances = {c: projections[c].covariances for c in conditions}
+    n_samples = {c: projections[c].n_samples for c in conditions}
+    del projections
+    _logger.info(f"[{music_type.value}] view {view}")
 
     # ---- 2. the event-locked maps and the metrics, on one shared timeline ----
     n_common = min(src.shape[-1] for src in sources.values())
@@ -592,6 +891,7 @@ def run_music(
             int(round(args.isc_window_s * sfreq)),
             max(1, int(round(args.isc_step_s * sfreq))),
         ),
+        reference=args.reference,
     )
     maps = context.onset_maps()
     observed, isc_time = context.evaluate(onset_maps=maps)
@@ -640,6 +940,7 @@ def run_music(
         isc_tests["component"] = isc_tests["component"].map(
             dict(enumerate(components, 1))
         )
+    binned = context.binned
     del sources, context
 
     pattern_bins = None
@@ -656,15 +957,11 @@ def run_music(
     }
 
     # ---- results ------------------------------------------------------------
-    results_dir = (
-        Path(args.results_dir)
-        if args.results_dir
-        else ProjectPaths.PROJECT_ROOT / "results" / experiment.value
-    )
+    results_dir = _results_dir(args)
     results_dir.mkdir(parents=True, exist_ok=True)
     prefix = (
-        f"music_beats_assr_component__{variant.value}__{_spectrum(args.band)}"
-        f"__pca{args.n_pca}__{music_type.value}__{events_token}__{token}"
+        f"music_beats_assr_component__{run_label(variant, args)}__{_spectrum(args.band)}"
+        f"__pca{args.n_pca}__{music_type.value}__{view}__{events_token}__{token}"
     )
     metrics = pd.DataFrame(
         [
@@ -752,7 +1049,7 @@ def run_music(
             **{f"null__{m}": v for m, v in swap.items()},
         )
     for name, frame in tables.items():
-        frame.insert(0, "variant", variant.value)
+        frame.insert(0, "variant", run_label(variant, args))
         frame.insert(1, "music_type", music_type.value)
         frame.to_csv(results_dir / f"{prefix}__{name}.csv", index=False)
     save_npz_atomic(
@@ -761,8 +1058,15 @@ def run_music(
         conditions=np.asarray(conditions),
         freqs=freqs,
         epoch_times=epoch_times,
-        baseline=np.asarray(baseline),
+        reference=np.asarray(args.reference),
+        baseline=np.asarray(baseline if baseline is not None else [], dtype=float),
+        window=np.asarray(window),
         filters=store["filters"],
+        assr_filters=store.get("assr_filters", store["filters"]),
+        music_pca=np.asarray(args.music_pca or 0),
+        music_pca_correlation=store.get(
+            "music_pca_correlation", np.ones(len(components))
+        ),
         assr_patterns=store["patterns"],
         channel_names=np.asarray(store["channels"]),
         **{f"maps__{c}": maps[c] for c in conditions},
@@ -790,7 +1094,7 @@ def run_music(
             mb.STAGE,
             f"{label}_{music_type.value}",
             spectrum=_spectrum(args.band),
-            analysis_type=variant.value,
+            analysis_type=run_label(variant, args),
             n_pca=args.n_pca,
             root=args.save_dir,
         )
@@ -882,7 +1186,37 @@ def run_music(
         save_path=plots_dir / "isc_time.png",
     )
     plt.close("all")
-    _logger.info(f"figures in {plots_dir}")
+    # The whole track, binned: rows are z-scored along time, so a condition mean away
+    # from 0 is a moment the listeners share (what the whole_* metrics score). It
+    # depends on neither the events nor the epoch, so it goes beside their folders.
+    stacked_bins, bin_participants, bin_conditions = mb.stack_conditions(
+        binned, participants, conditions
+    )
+    width = max(1, int(round(args.whole_bin_s * sfreq)))
+    whole_s = stacked_bins.shape[-1] * width / sfreq
+    whole_marks = [t for t in sections if t <= whole_s]
+    whole_path = plots_dir.parent.parent / "condition_mean_tf_maps_whole.png"
+    plot_condition_mean_tf_maps(
+        stacked_bins,
+        bin_participants,
+        bin_conditions,
+        conditions,
+        freqs,
+        (np.arange(stacked_bins.shape[-1]) + 0.5) * width / sfreq,
+        comp_index,
+        label=(
+            f"{run_label(variant, args)} pca{args.n_pca} on {music_type.value}, {view}, "
+            f"{args.whole_bin_s:g} s bins of the time-z-scored maps"
+        ),
+        time_marks=np.asarray(whole_marks) if whole_marks else None,
+        alignment_note="ASSR fit's anchor",
+        component_prefix=COMPONENT_PREFIX,
+        component_names=comp_names,
+        panel_size=WHOLE_PANEL_SIZE,
+        save_path=whole_path,
+    )
+    plt.close("all")
+    _logger.info(f"figures in {plots_dir}; the whole track in {whole_path}")
 
 
 def _shift_null(
@@ -954,7 +1288,7 @@ def _draw(
     dataset_label: str,
     plots_dir: Path,
     *,
-    baseline: tuple[float, float],
+    baseline: tuple[float, float] | None,
 ) -> None:
     trials_note = ", ".join(f"{c} {n} events" for c, n in n_trials.items())
     shared = {
@@ -962,11 +1296,12 @@ def _draw(
         "alignment_note": "ASSR fit's anchor",
         "component_prefix": COMPONENT_PREFIX,
         "component_names": comp_names,
+        "unit": map_unit(baseline),
     }
     stacked, rows_participants, rows_conditions = mb.stack_conditions(
         maps, participants, conditions
     )
-    marks = [baseline[0], baseline[1], 0.0]  # the baseline window, the onset
+    marks = epoch_marks(baseline)
     plot_condition_mean_tf_maps(
         stacked,
         rows_participants,
@@ -1037,6 +1372,10 @@ def _draw(
         panels = ["ASSR filter", "ASSR pattern"] + [
             f"music pattern\n{c}" for c in conditions
         ]
+        if "assr_filters" in store:
+            stack.insert(0, store["assr_filters"][i])
+            panels[0] = f"filter in music\nPCA {args.music_pca}"
+            panels.insert(0, "ASSR filter")
         maps_k = np.vstack(stack)
         r = mb.pattern_correlation(
             maps_k, np.repeat(store["patterns"][i][None], len(stack), axis=0)

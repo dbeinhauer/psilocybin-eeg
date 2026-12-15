@@ -1,7 +1,7 @@
 #!/bin/bash
 #PBS -N PSILO_MUSIC_BEATS_ASSR_COMPONENT_10
-#PBS -l walltime=2:00:00
-#PBS -l select=1:ncpus=1:mem=32gb:scratch_local=10gb
+#PBS -l walltime=3:00:00
+#PBS -l select=1:ncpus=1:mem=100gb:scratch_local=10gb
 #PBS -m ae
 #PBS -j oe
 
@@ -18,10 +18,16 @@
 #       several stores (about 1-1.5 h per store for both pieces)
 #   qsub -v MUSIC=PSYTRANCE,EVENTS=bass run_music_beats_assr_component.pbs
 #       the off-beat bass notes instead of the kicks
+#   qsub -v RUNS=placebo_fit_all,N_PCA=3,MUSIC_PCA=10 run_music_beats_assr_component.pbs
+#       the pca-3 ASSR filter on the music reduced to its 10 leading PCs
 #   qsub -v CONDITIONS=Placebo,COHORT=all run_music_beats_assr_component.pbs
-#       the Placebo-only variant: Placebo alone, every valid recording
+#       the Placebo-only variant: Placebo alone, every valid recording, plus
+#       the paired Placebo-Psilocybin comparison (NO_COMPARISON=1 skips it)
+#   qsub -v RUNS=placebo_fit_all,N_PCA=3,REFERENCE=baseline run_music_beats_assr_component.pbs
+#       the pre-event baseline instead of the default beat-centred maps
 #   qsub -v MUSIC=CLASSIC,BASELINE=-0.25:-0.1 run_music_beats_assr_component.pbs
-#       another baseline window (each epoch / baseline gets its own directory)
+#       another baseline window (implies REFERENCE=baseline; each epoch /
+#       reference gets its own directory)
 #
 # PARAMETERS   (qsub -v NAME=value,NAME2="a b"; the defaults in brackets)
 #   RUNS        [tracks]   stage-06b stores, any of: tracks (time-axis join),
@@ -34,11 +40,27 @@
 #   MUSIC       [CLASSIC PSYTRANCE]
 #   CONDITIONS  [Placebo Psilocybin]
 #   COHORT      [paired]   paired: participants with both conditions; all
+#   MUSIC_PCA   []         N: the filter restricted to the music's N leading
+#                          principal components (the music reduced to them, then
+#                          filtered); the basis pooled over every recording of
+#                          both conditions, its covariance cached per recording
+#                          (the first run pays one extra read of the store)
+#   NO_COMPARISON [0]      1: read only CONDITIONS / COHORT; by default a run also
+#                          reads the paired Placebo-Psilocybin view when that is
+#                          not the one asked for (shared projection, own outputs)
 #   EVENTS      []         empty = kick for PSYTRANCE, beat for CLASSIC; or any of
 #                          kick bass beat section
+#   REFERENCE   [centred]  centred: no pre-event window; the mean over trials,
+#                          each frequency row minus its mean over an epoch with
+#                          the event in the middle, over its whole-recording SD.
+#                          baseline: every trial referenced to its pre-event
+#                          window (the 06b/09 map); BASELINE alone selects it
 #   PRE / POST  []         epoch seconds before / after each event; empty = per
-#                          piece: PSYTRANCE 0.05 / 0.15, CLASSIC 0.25 / 0.53
-#   BASELINE    []         'lo:hi' seconds; empty = per piece: PSYTRANCE
+#                          piece: centred PSYTRANCE 0.205 / 0.205 (one kick
+#                          period), CLASSIC 0.4 / 0.4; baseline PSYTRANCE
+#                          0.05 / 0.15, CLASSIC 0.25 / 0.53
+#   BASELINE    []         'lo:hi' seconds, the pre-event window of
+#                          REFERENCE=baseline; empty = per piece: PSYTRANCE
 #                          -0.05:-0.02, CLASSIC -0.25:-0.05
 #   SHIFT_NULL  [200]      surrogates of the fixed-filter time-shift null; 0 skips
 #   SWAP_NULL   [1]        0: skip the condition-swap null (paired runs only)
@@ -52,8 +74,10 @@
 #   1. every music recording's wavelet power is z-scored along time per
 #      (channel, frequency), as the ASSR fit's input was, and projected through
 #      the chosen components' stored filters at every frequency;
-#   2. a trial is cut around every annotated event, normalised by its pre-event
-#      window and the median over trials kept (the 06b/09 onset TF map);
+#   2. a trial is cut around every annotated event, the event in the middle,
+#      and the mean over trials kept, each frequency row minus its mean over the
+#      epoch over its whole-recording SD; with REFERENCE=baseline each trial is
+#      normalised by its pre-event window and the median kept (the 06b/09 map);
 #   3. TF-map metrics (onset and whole-recording energy: SNR per condition and
 #      pooled, Placebo - Psilocybin; CorrCA ISC) against the time-shift null: the
 #      same filter on every recording circularly shifted by its own random lag;
@@ -70,7 +94,9 @@
 # skips only its run.
 #
 # OUTPUT
-#   results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<events>__*.{csv,npz}
+#   results/psilo_music/music_beats_assr_component__<variant>__<spectrum>__pca<N>__<Music>__<view>__<events>__*.{csv,npz}
+#   plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/
+#       condition_mean_tf_maps_whole.png (the whole track, 0.2 s bins)
 #   plots/10-music-beats-assr-component/<Placebo|JoinedSeparate>_<Music>/<spectrum>/<variant>/pca_<N>/<events>/<epoch>/
 #       condition_mean_tf_maps_onset.png, participants/onset_*.png,
 #       shift_null_isc.png, shift_null_contrast.png, shift_null_snr.png,
@@ -136,7 +162,7 @@ echo "runs: $RUNS, PCA dimensions: $N_PCA, band: ${BAND:-broadband}, components:
 
 # The runner heredoc below is quoted, so these are read from the container
 # environment at run time rather than substituted here.
-for NAME in RUNS N_PCA BAND LOG_POWER COMPONENTS MUSIC CONDITIONS COHORT EVENTS PRE POST BASELINE SHIFT_NULL SWAP_NULL N_SWAPS; do
+for NAME in RUNS N_PCA BAND LOG_POWER COMPONENTS MUSIC CONDITIONS COHORT NO_COMPARISON MUSIC_PCA EVENTS PRE POST BASELINE REFERENCE SHIFT_NULL SWAP_NULL N_SWAPS; do
     export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
 done
 
@@ -152,6 +178,9 @@ EXTRA=()
 [[ "${LOG_POWER:-0}" == "1" ]] && EXTRA+=(--log_power)
 [[ -n "${EVENTS:-}" ]] && EXTRA+=(--event_kinds $EVENTS)
 [[ -n "${BASELINE:-}" ]] && EXTRA+=("--baseline=$BASELINE")
+[[ -n "${REFERENCE:-}" ]] && EXTRA+=(--reference "$REFERENCE")
+[[ "${NO_COMPARISON:-0}" == "1" ]] && EXTRA+=(--no_comparison)
+[[ -n "${MUSIC_PCA:-}" ]] && EXTRA+=(--music_pca "$MUSIC_PCA")
 [[ -n "${PRE:-}" ]] && EXTRA+=(--pre_s "$PRE")
 [[ -n "${POST:-}" ]] && EXTRA+=(--post_s "$POST")
 [[ "${SWAP_NULL:-1}" == "0" ]] && EXTRA+=(--no_swap_null)

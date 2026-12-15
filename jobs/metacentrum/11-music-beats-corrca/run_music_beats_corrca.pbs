@@ -16,9 +16,14 @@
 #   qsub -v FITS="tracks placebo_fit" -l walltime=16:00:00 run_music_beats_corrca.pbs
 #       several fits, one after another (each ~4-8 h for both pieces)
 #   qsub -v FITS=placebo_fit_all,CONDITIONS=Placebo,COHORT=all run_music_beats_corrca.pbs
-#       the Placebo-only variant: fitted and read on every Placebo recording
+#       the Placebo-only variant: fitted and read on every Placebo recording,
+#       plus the paired Placebo-Psilocybin comparison (descriptive: Placebo is
+#       in-sample; NO_COMPARISON=1 skips it)
+#   qsub -v MUSIC=CLASSIC,REFERENCE=baseline run_music_beats_corrca.pbs
+#       the pre-event baseline instead of the default beat-centred maps: the
+#       stored fit is read back, only the read-out reruns
 #   qsub -v MUSIC=CLASSIC,BASELINE=-0.25:-0.1 run_music_beats_corrca.pbs
-#       another baseline: the stored fit is read back, only the read-out reruns
+#       another baseline window (implies REFERENCE=baseline)
 #   qsub -v MUSIC=PSYTRANCE,EVENTS=bass run_music_beats_corrca.pbs
 #       the off-beat bass notes instead of the kicks
 #
@@ -39,11 +44,22 @@
 #   MUSIC       [CLASSIC PSYTRANCE]
 #   CONDITIONS  [Placebo Psilocybin]   conditions read (the fit reads its own)
 #   COHORT      [paired]   paired: participants with both conditions; all
+#   NO_COMPARISON [0]      1: read only CONDITIONS / COHORT; by default a run also
+#                          reads the paired Placebo-Psilocybin view when that is
+#                          not the one asked for (shared projection, own outputs)
 #   EVENTS      []         empty = kick for PSYTRANCE, beat for CLASSIC; or any of
 #                          kick bass beat section
+#   REFERENCE   [centred]  centred: no pre-event window; the mean over trials,
+#                          each frequency row minus its mean over an epoch with
+#                          the event in the middle, over its whole-recording SD.
+#                          baseline: every trial referenced to its pre-event
+#                          window (the 06b/09 map); BASELINE alone selects it
 #   PRE / POST  []         epoch seconds before / after each event; empty = per
-#                          piece: PSYTRANCE 0.05 / 0.15, CLASSIC 0.25 / 0.53
-#   BASELINE    []         'lo:hi' seconds; empty = per piece: PSYTRANCE
+#                          piece: centred PSYTRANCE 0.205 / 0.205 (one kick
+#                          period), CLASSIC 0.4 / 0.4; baseline PSYTRANCE
+#                          0.05 / 0.15, CLASSIC 0.25 / 0.53
+#   BASELINE    []         'lo:hi' seconds, the pre-event window of
+#                          REFERENCE=baseline; empty = per piece: PSYTRANCE
 #                          -0.05:-0.02, CLASSIC -0.25:-0.05
 #   SHIFT_NULL  [200]      surrogates of the refit time-shift null; 0 skips
 #   SWAP_NULL   [1]        0: skip the condition-swap null (separate fit only)
@@ -79,7 +95,7 @@
 #   plots/11-music-beats-corrca/<FitLabel>_<Music>/broadband/<variant>/pca_<N>/
 #       shared_spatial_topomap_{pattern,filter}.png, influence/
 #       <view>/ condition_mean_topomaps.png, condition_isc.png, frequency_isc.png,
-#               isc_time.png, condition_mean_tf_maps_whole.png, topomaps_CC<k>.png
+#               isc_time.png, condition_mean_tf_maps_whole.png
 #       <view>/<events>/<epoch>/ condition_mean_tf_maps_onset.png,
 #               shift_null_{isc,contrast,snr}.png, swap_null.png
 #
@@ -145,7 +161,7 @@ echo "fits: $FITS, PCA dimensions: $N_PCA, music: $MUSIC, conditions: $CONDITION
 
 # The runner heredoc below is quoted, so these are read from the container
 # environment at run time rather than substituted here.
-for NAME in FITS N_PCA GAMMA LOG_POWER FORCE_FIT INFLUENCE STORE COMPONENTS MUSIC CONDITIONS COHORT EVENTS PRE POST BASELINE SHIFT_NULL SWAP_NULL N_SWAPS; do
+for NAME in FITS N_PCA GAMMA LOG_POWER FORCE_FIT INFLUENCE STORE COMPONENTS MUSIC CONDITIONS COHORT NO_COMPARISON EVENTS PRE POST BASELINE REFERENCE SHIFT_NULL SWAP_NULL N_SWAPS; do
     export "SINGULARITYENV_$NAME=${!NAME}" "APPTAINERENV_$NAME=${!NAME}"
 done
 
@@ -165,6 +181,8 @@ EXTRA=()
 [[ -n "${COMPONENTS:-}" ]] && EXTRA+=(--components $COMPONENTS)
 [[ -n "${EVENTS:-}" ]] && EXTRA+=(--event_kinds $EVENTS)
 [[ -n "${BASELINE:-}" ]] && EXTRA+=("--baseline=$BASELINE")
+[[ -n "${REFERENCE:-}" ]] && EXTRA+=(--reference "$REFERENCE")
+[[ "${NO_COMPARISON:-0}" == "1" ]] && EXTRA+=(--no_comparison)
 [[ -n "${PRE:-}" ]] && EXTRA+=(--pre_s "$PRE")
 [[ -n "${POST:-}" ]] && EXTRA+=(--post_s "$POST")
 [[ "${SWAP_NULL:-1}" == "0" ]] && EXTRA+=(--no_swap_null)

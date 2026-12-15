@@ -86,6 +86,26 @@ class TestProjection:
         np.testing.assert_allclose(out.covariances, cov, rtol=1e-4)
         assert out.n_samples == 400
 
+    def test_subset_matches_projecting_only_those_recordings(self, tmp_path):
+        rng = np.random.default_rng(10)
+        data = {p: rng.gamma(2.0, size=(4, 3, 120)) for p in ("001", "002", "003")}
+        wavelet_set = _write_set(tmp_path / "set", data)
+        filters = rng.normal(size=(2, 4))
+        whole = mb.project_components(wavelet_set, list(data), filters, CHANNELS)
+        part = whole.subset(["003", "001"])
+        direct = mb.project_components(wavelet_set, ["003", "001"], filters, CHANNELS)
+        np.testing.assert_allclose(part.sources, direct.sources)
+        np.testing.assert_allclose(part.covariances, direct.covariances)
+        np.testing.assert_allclose(
+            part.recording_covariances, direct.recording_covariances
+        )
+        assert part.n_samples == direct.n_samples and part.participants == [
+            "003",
+            "001",
+        ]
+        with pytest.raises(ValueError, match="not projected"):
+            whole.subset(["004"])
+
     def test_reads_a_store_channel_subset_in_store_order(self, tmp_path):
         rng = np.random.default_rng(1)
         data = {p: rng.gamma(2.0, size=(4, 3, 100)) for p in ("001", "002")}
@@ -115,6 +135,50 @@ class TestProjection:
         )
         with pytest.raises(ValueError, match="filters"):
             mb.project_components(wavelet_set, ["001"], np.ones((1, 3)), CHANNELS)
+
+
+class TestMusicPca:
+    def test_restriction_is_the_filter_on_the_reduced_data(self):
+        rng = np.random.default_rng(16)
+        x = rng.normal(size=(6, 4000)) * np.array([5, 4, 3, 1, 0.5, 0.2])[:, None]
+        mix = np.linalg.qr(rng.normal(size=(6, 6)))[0]
+        x = mix @ x
+        cov = x @ x.T / x.shape[1]
+        w = rng.normal(size=(2, 6))
+        restricted, r = mb.pca_restricted_filters(w, cov, 3)
+        evals, evecs = np.linalg.eigh(cov)
+        top = evecs[:, np.argsort(evals)[::-1][:3]]
+        reduced = top @ top.T @ x  # the data kept to its three leading PCs
+        np.testing.assert_allclose(restricted @ x, w @ reduced, atol=1e-8)
+        for k in range(2):
+            expected = np.corrcoef(restricted[k] @ x, w[k] @ x)[0, 1]
+            np.testing.assert_allclose(r[k], expected, atol=1e-3)
+
+    def test_full_rank_changes_nothing(self):
+        rng = np.random.default_rng(17)
+        a = rng.normal(size=(5, 5))
+        w = rng.normal(size=(1, 5))
+        restricted, r = mb.pca_restricted_filters(w, a @ a.T, 5)
+        np.testing.assert_allclose(restricted, w, atol=1e-10)
+        np.testing.assert_allclose(r, 1.0)
+        with pytest.raises(ValueError, match="n_components"):
+            mb.pca_restricted_filters(w, a @ a.T, 6)
+
+    def test_pooled_covariance_and_its_cache(self, tmp_path):
+        rng = np.random.default_rng(18)
+        data = {p: rng.gamma(2.0, size=(4, 3, 150)) for p in ("001", "002")}
+        wavelet_set = _write_set(tmp_path / "set", data)
+        sets, parts = {"Placebo": wavelet_set}, {"Placebo": ["001", "002"]}
+        cache = tmp_path / "cache"
+        cov, n = mb.pooled_channel_covariance(sets, parts, CHANNELS, cache_dir=cache)
+        expected = np.zeros((4, 4))
+        for p in ("001", "002"):
+            z = _zscore(data[p].astype(np.float32).astype(float)).reshape(4, -1)
+            expected += z @ z.T
+        np.testing.assert_allclose(cov, expected / (2 * 3 * 150), rtol=1e-4)
+        assert n == 2 and len(list(cache.rglob("*.npz"))) == 2
+        again, _ = mb.pooled_channel_covariance(sets, parts, CHANNELS, cache_dir=cache)
+        np.testing.assert_allclose(again, cov)
 
 
 class TestPatterns:
@@ -240,6 +304,74 @@ class TestCircularOnsetMaps:
             mb.circular_onset_maps(rolled, onsets, 8, 12, mask),
             atol=1e-5,
         )
+
+
+class TestCentredReference:
+    def test_rows_average_zero_and_an_offset_is_removed(self):
+        rng = np.random.default_rng(13)
+        trials = rng.normal(size=(2, 3, 40, 20))
+        centred = mb.reference_map(trials, "centred")
+        np.testing.assert_allclose(centred.mean(axis=-1), 0.0, atol=1e-12)
+        # The mean over trials, so centring every trial first gives the same map.
+        per_trial = trials - trials.mean(axis=-1, keepdims=True)
+        np.testing.assert_allclose(centred, per_trial.mean(axis=-2), atol=1e-12)
+        offsets = np.array([5.0, -2.0, 0.5])[:, None, None]  # one per row
+        shifted = mb.reference_map(trials + offsets, "centred")
+        np.testing.assert_allclose(shifted, centred, atol=1e-12)
+
+    def test_keeps_a_rise_that_spans_the_onset(self):
+        # A response smeared across the onset: a pre-event baseline eats part of it,
+        # the centring keeps its full height above the cycle mean.
+        n_t, pre, post = 4000, 10, 10
+        onsets = np.arange(20, 3980, 20)  # epochs tile the axis: one cycle each
+        sources = np.zeros((1, 1, 1, n_t))
+        for onset in onsets:
+            sources[..., onset - 3 : onset + 3] += 1.0
+        maps = mb.onset_tf_maps(sources, onsets, pre, post, None, "centred")
+        row = maps[0, 0, 0] * sources[0, 0, 0].std()  # back to the input's unit
+        np.testing.assert_allclose(row[pre - 3 : pre + 3], 1.0 - 6 / 20, atol=1e-5)
+        np.testing.assert_allclose(row[: pre - 3], -6 / 20, atol=1e-5)
+
+    def test_in_each_recordings_own_sd(self):
+        # A recording's gain (a component's w'Rw) does not weigh its map.
+        rng = np.random.default_rng(15)
+        sources = rng.normal(size=(2, 1, 2, 800))
+        onsets = np.arange(20, 780, 30)
+        maps = mb.onset_tf_maps(sources, onsets, 10, 10, None, "centred")
+        gained = sources * np.array([1e-5, 40.0])[:, None, None, None]
+        np.testing.assert_allclose(
+            mb.onset_tf_maps(gained, onsets, 10, 10, None, "centred"), maps, rtol=1e-4
+        )
+
+    def test_circular_matches_onset_maps_and_metric_context_uses_it(self):
+        rng = np.random.default_rng(14)
+        sources = rng.normal(size=(3, 1, 2, 600))
+        onsets = np.arange(20, 580, 25)
+        np.testing.assert_allclose(
+            mb.circular_onset_maps(sources, onsets, 10, 10, None, None, "centred"),
+            mb.onset_tf_maps(sources, onsets, 10, 10, None, "centred"),
+            atol=1e-5,
+        )
+        ctx = mb.MetricContext(
+            {"A": sources},
+            {"A": onsets},
+            ["A"],
+            pre=10,
+            post=10,
+            baseline_mask=None,
+            window_mask=np.ones(20, dtype=bool),
+            bin_width=20,
+            paired=False,
+            reference="centred",
+        )
+        np.testing.assert_allclose(ctx.onset_maps()["A"].mean(axis=-1), 0.0, atol=1e-5)
+
+    def test_rejects_a_bad_reference_or_a_missing_baseline(self):
+        trials = np.zeros((4, 10))
+        with pytest.raises(ValueError, match="reference must be"):
+            mb.reference_map(trials, "silence")
+        with pytest.raises(ValueError, match="baseline_mask"):
+            mb.reference_map(trials, "baseline", None)
 
 
 class TestShiftedIsc:
